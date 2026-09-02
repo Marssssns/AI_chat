@@ -19,13 +19,15 @@ import threading
 from typing import List, Optional
 
 # 从 chromadb.api.types 导入 EmbeddingFunction 协议类、Documents 类型别名和 Embeddings 类型别名
+# 先导入 backend.config：它负责加载 .env 并设置 HF_HUB_OFFLINE=1（离线模式）。
+# 必须早于 sentence_transformers / huggingface_hub 导入——huggingface_hub 会在 import
+# 时缓存离线开关常量，若顺序颠倒它仍会去联网探测镜像（hf-mirror 超时刷屏）。
+from backend.config import RAG_EMBED_MODEL
+
 from chromadb.api.types import EmbeddingFunction, \
     Documents, Embeddings
 # 从 sentence_transformers 导入 SentenceTransformer，用于加载和使用本地嵌入模型
 from sentence_transformers import SentenceTransformer
-
-# 从 backend.config 导入 RAG_EMBED_MODEL 常量，作为默认模型名称
-from backend.config import RAG_EMBED_MODEL
 
 # 获取当前模块的 logger，用于输出日志
 logger = logging.getLogger(__name__)

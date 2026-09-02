@@ -24,18 +24,21 @@ from datetime import datetime
 from threading import Lock
 from typing import List, Optional
 
-import numpy as np
-import torch
-from langchain_core.documents import Document
-from sentence_transformers import SentenceTransformer
-from sklearn.metrics.pairwise import cosine_similarity
-
+# 先导入 backend.config：它负责加载 .env 并设置 HF_HUB_OFFLINE=1（离线模式）。
+# 必须早于 torch / sentence_transformers / huggingface_hub 导入——huggingface_hub
+# 在 import 时缓存离线开关常量，顺序颠倒则仍会联网探测镜像（hf-mirror 超时刷屏）。
 from backend.config import (
     CHUNK_OVERLAP_TOKENS,
     MAX_CHUNK_TOKENS,
     SPLIT_EMBED_MODEL,
     get_chunker_similarity_percentile,
 )
+
+import numpy as np
+import torch
+from langchain_core.documents import Document
+from sentence_transformers import SentenceTransformer
+from sklearn.metrics.pairwise import cosine_similarity
 
 logger = logging.getLogger(__name__)
 
