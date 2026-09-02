@@ -1,0 +1,26 @@
+# ── Python ──────────────────────────────
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+
+# ── 虚拟环境 ────────────────────────────
+.venv/
+venv/
+
+# ── 本地密钥（真实值不入库，模板见 .env.example）──
+.env
+
+# ── IDE ─────────────────────────────────
+.idea/
+.jbeval/
+.vscode/
+
+# ── RAG 向量库持久化数据（本地运行产生）────
+chroma_data/
+
+# ── 本地运行日志 / 调试脚本 / 接口测试脚手架 ──
+*.log
+_ex_tools_probe.py
+test_main.http

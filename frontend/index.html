@@ -1,0 +1,383 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>AI 陪伴</title>
+  <style>
+    :root {
+      /* ── 暖黄色系配色 ── */
+      --bg-top: #FDF7E9;
+      --bg-bottom: #F7EBD4;
+      --card-user: #FFFFFF;   /* 用户气泡 */
+      --card-ai: #F1E5C9;     /* AI 气泡 */
+      --accent: #C9822E;      /* 主色（暖琥珀） */
+      --accent-hover: #AE6C1F;
+      --accent-soft: #E9D3B0;
+      --text: #43392C;        /* 暖深棕文字 */
+      --text-muted: #988972;
+      --border: #E7D9BC;
+      --shadow: 0 1px 2px rgba(120, 90, 40, .08), 0 2px 8px rgba(120, 90, 40, .06);
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body { height: 100%; }
+
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+                   "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      color: var(--text);
+      background: linear-gradient(180deg, var(--bg-top), var(--bg-bottom));
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+
+    /* ── 顶部栏 ── */
+    header {
+      flex-shrink: 0;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 12px 24px;
+      background: rgba(255, 252, 244, .72);
+      backdrop-filter: blur(8px);
+      border-bottom: 1px solid var(--border);
+    }
+    .avatar {
+      width: 36px; height: 36px;
+      border-radius: 50%;
+      background: var(--accent);
+      color: #fff;
+      display: grid; place-items: center;
+      font-size: 18px;
+    }
+    .title { font-size: 16px; font-weight: 600; }
+    .subtitle { font-size: 12px; color: var(--text-muted); }
+    .memory-link {
+      margin-left: auto;
+      font-size: 14px;
+      color: var(--accent);
+      text-decoration: none;
+      padding: 6px 12px;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      transition: background .2s ease, border-color .2s ease;
+    }
+    .memory-link:hover { background: var(--accent-soft); border-color: var(--accent); }
+
+    /* ── 消息展示区 ── */
+    main {
+      flex: 1;
+      overflow-y: auto;
+      padding: 24px 16px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .row { display: flex; animation: fadeIn .3s ease; }
+    .row.user { justify-content: flex-end; }   /* 用户气泡靠右 */
+    .row.ai   { justify-content: flex-start; } /* AI 气泡靠左 */
+
+    .bubble {
+      max-width: 72%;
+      padding: 10px 14px;
+      border-radius: 16px;
+      line-height: 1.6;
+      font-size: 15px;
+      white-space: pre-wrap;
+      word-break: break-word;
+      box-shadow: var(--shadow);
+    }
+    .row.user .bubble { background: var(--card-user); border-bottom-right-radius: 4px; }
+    .row.ai   .bubble { background: var(--card-ai);   border-bottom-left-radius: 4px; }
+
+    /* 打字中动画：三个跳动小点 */
+    .typing { display: inline-flex; gap: 4px; padding: 5px 2px; }
+    .typing span {
+      width: 7px; height: 7px; border-radius: 50%;
+      background: var(--accent);
+      animation: bounce 1.2s infinite ease-in-out;
+    }
+    .typing span:nth-child(2) { animation-delay: .15s; }
+    .typing span:nth-child(3) { animation-delay: .3s; }
+
+    /* 错误提示 */
+    .error-note {
+      align-self: center;
+      font-size: 13px;
+      color: #B4552D;
+      background: #FBEAE0;
+      padding: 8px 14px;
+      border-radius: 10px;
+      animation: fadeIn .3s ease;
+    }
+
+    @keyframes fadeIn {
+      from { opacity: 0; transform: translateY(8px); }
+      to   { opacity: 1; transform: translateY(0); }
+    }
+    @keyframes bounce {
+      0%, 60%, 100% { transform: translateY(0); opacity: .45; }
+      30%           { transform: translateY(-5px); opacity: 1; }
+    }
+
+    /* ── 输入区（固定在底部） ── */
+    footer {
+      flex-shrink: 0;
+      padding: 12px 16px 16px;
+      background: rgba(255, 252, 244, .72);
+      backdrop-filter: blur(8px);
+      border-top: 1px solid var(--border);
+    }
+    .input-box {
+      max-width: 760px;
+      margin: 0 auto;
+      display: flex;
+      align-items: flex-end;
+      gap: 10px;
+      background: #fff;
+      border: 1px solid var(--border);
+      border-radius: 20px;
+      padding: 10px 12px 10px 16px;
+      box-shadow: var(--shadow);
+      transition: border-color .2s ease, box-shadow .2s ease;
+    }
+    .input-box:focus-within {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 3px var(--accent-soft);
+    }
+    #input {
+      flex: 1;
+      border: none;
+      outline: none;
+      resize: none;
+      font: inherit;
+      font-size: 15px;
+      line-height: 1.5;
+      max-height: 140px;
+      background: transparent;
+      color: var(--text);
+    }
+    #send {
+      flex-shrink: 0;
+      width: 40px; height: 40px;
+      border: none;
+      border-radius: 50%;
+      background: var(--accent);
+      color: #fff;
+      font-size: 18px;
+      cursor: pointer;
+      display: grid; place-items: center;
+      transition: background .2s ease, transform .1s ease, opacity .2s ease;
+    }
+    #send:hover:not(:disabled)  { background: var(--accent-hover); transform: translateY(-1px); }
+    #send:active:not(:disabled) { transform: translateY(0); }
+    #send:disabled { background: #D8C9AC; cursor: not-allowed; opacity: .6; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="avatar">🐾</div>
+    <div>
+      <div class="title"></div>
+      <div class="subtitle"></div>
+    </div>
+    <a href="/memory" class="memory-link" title="保存长期记忆">记忆库</a>
+  </header>
+
+  <main id="messages"></main>
+
+  <footer>
+    <div class="input-box">
+      <textarea id="input" rows="1" placeholder="输入消息，Enter 发送，Shift+Enter 换行"></textarea>
+      <button id="send" disabled title="发送">➤</button>
+    </div>
+  </footer>
+
+  <script>
+    // ── 可配置项：后端 API 地址（避免硬编码，方便切换环境） ──
+    const API_BASE_URL = "http://127.0.0.1:8000";
+
+    const messagesEl = document.getElementById("messages");
+    const inputEl = document.getElementById("input");
+    const sendBtn = document.getElementById("send");
+
+    // ── 聊天历史：localStorage 本地快照 + MySQL(/history) 兜底恢复 ──
+    // 这样在 / 与 /memory 之间切换、或按 F5 刷新时，历史不再丢失。
+    const STORAGE_KEY = "ai_chat_history_v1";   // 变量名避开 window.history，取名 chatLog
+    let chatLog = [];                            // [{role:"user"|"ai", text}, ...]
+
+    // 纯 DOM 渲染一条气泡（不落库），供渲染与启动恢复共用
+    function renderBubble(role, text) {
+      const row = document.createElement("div");
+      row.className = "row " + role;
+      const bubble = document.createElement("div");
+      bubble.className = "bubble";
+      bubble.textContent = text;
+      row.appendChild(bubble);
+      messagesEl.appendChild(row);
+      scrollToBottom();
+      return row;
+    }
+
+    // 新增一条消息气泡：渲染 + 记入本地历史并落盘
+    function addMessage(role, text) {
+      renderBubble(role, text);
+      chatLog.push({ role: role, text: text });
+      saveHistory();
+    }
+
+    // 把当前会话快照写入 localStorage
+    function saveHistory() {
+      try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(chatLog));
+      } catch (e) {
+        // 隐私模式 / 超限等异常静默忽略，不影响聊天
+      }
+    }
+
+    // 启动恢复历史：优先 localStorage（即时），没有时向后端 /history 兜底
+    async function restoreHistory() {
+      let saved = null;
+      try {
+        saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || "null");
+      } catch (e) { /* 数据损坏时忽略 */ }
+
+      if (Array.isArray(saved) && saved.length > 0) {
+        chatLog = saved;
+        for (const m of saved) {
+          if (m && (m.role === "user" || m.role === "ai") && typeof m.text === "string") {
+            renderBubble(m.role, m.text);
+          }
+        }
+      } else {
+        // localStorage 无数据（换了浏览器 / 清了站点数据）→ 从数据库拉最近对话
+        try {
+          const resp = await fetch(API_BASE_URL + "/history?limit=50");
+          if (resp.ok) {
+            const list = await resp.json();      // [{role:"user"/"assistant", content}, ...]
+            if (Array.isArray(list)) {
+              for (const it of list) {
+                const content = (it && it.content) || "";
+                if (!content.trim()) continue;
+                const role = it.role === "assistant" ? "ai" : "user";
+                renderBubble(role, content);
+                chatLog.push({ role: role, text: content });
+              }
+              saveHistory();   // 兜底结果也缓存进本地，下次直接秒开
+            }
+          }
+        } catch (e) {
+          // 后端未启动等：保持空白，交给欢迎语兜底
+        }
+      }
+
+      // 两种来源都为空时才显示欢迎语（纯 UI，不写入 chatLog）
+      if (!messagesEl.querySelector(".row")) {
+        renderBubble("ai", "你好呀有什么想聊的吗？");
+      }
+      scrollToBottom();
+    }
+
+    // 显示「AI 正在输入…」的三个跳动点
+    function showTyping() {
+      const row = document.createElement("div");
+      row.className = "row ai";
+      row.id = "typing-row";
+      const bubble = document.createElement("div");
+      bubble.className = "bubble";
+      bubble.innerHTML = '<div class="typing"><span></span><span></span><span></span></div>';
+      row.appendChild(bubble);
+      messagesEl.appendChild(row);
+      scrollToBottom();
+    }
+
+    function hideTyping() {
+      const row = document.getElementById("typing-row");
+      if (row) row.remove();
+    }
+
+    // 错误提示
+    function showError(text) {
+      const note = document.createElement("div");
+      note.className = "error-note";
+      note.textContent = text;
+      messagesEl.appendChild(note);
+      scrollToBottom();
+    }
+
+    function scrollToBottom() {
+      messagesEl.scrollTop = messagesEl.scrollHeight;
+    }
+
+    // 发送期间禁用输入框与按钮，防止重复提交
+    function setSending(sending) {
+      inputEl.disabled = sending;
+      updateSendState();
+    }
+
+    // 按钮状态：无内容或发送中时置灰
+    function updateSendState() {
+      const hasText = inputEl.value.trim().length > 0;
+      sendBtn.disabled = !hasText || inputEl.disabled;
+    }
+
+    // 输入框自适应高度
+    function autoResize() {
+      inputEl.style.height = "auto";
+      inputEl.style.height = Math.min(inputEl.scrollHeight, 140) + "px";
+    }
+
+    async function sendMessage() {
+      const text = inputEl.value.trim();
+      if (!text || inputEl.disabled) return;
+
+      // 1. 用户消息立即上屏，清空输入并禁用
+      addMessage("user", text);
+      inputEl.value = "";
+      autoResize();
+      setSending(true);
+
+      // 2. 显示加载动画
+      showTyping();
+
+      try {
+        const resp = await fetch(API_BASE_URL + "/chat", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ message: text }),
+        });
+        if (!resp.ok) throw new Error("后端返回错误：" + resp.status);
+        const data = await resp.json();
+        hideTyping();
+        addMessage("ai", data.response || "（空回复）");
+      } catch (err) {
+        hideTyping();
+        showError("请求失败，请确认后端已启动：" + err.message);
+      } finally {
+        setSending(false);
+        inputEl.focus();
+      }
+    }
+
+    // Enter 发送 / Shift+Enter 换行
+    inputEl.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.shiftKey) {
+        e.preventDefault();
+        sendMessage();
+      }
+    });
+
+    inputEl.addEventListener("input", () => {
+      updateSendState();
+      autoResize();
+    });
+
+    sendBtn.addEventListener("click", sendMessage);
+
+    // 启动时恢复聊天历史（异步：localStorage → /history 兜底 → 欢迎语）
+    restoreHistory();
+  </script>
+</body>
+</html>

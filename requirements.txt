@@ -1,0 +1,15 @@
+langchain-mcp-adapters
+python-dotenv>=1.0.0   # 读取本地 .env（真实密钥不入库）
+fastapi>=0.110.0
+uvicorn[standard]>=0.29.0
+langgraph>=0.2.0
+langchain-openai>=1.6.0   # ChatOpenAI（LLM 统一调用入口，标准：llm_with_tools.invoke）
+openai>=1.30.0            # ChatOpenAI 底层依赖，不直接使用其客户端 API
+sqlalchemy>=2.0.0
+pymysql>=1.1.0
+
+# ── RAG 长期记忆系统 ───────────────────────────────
+chromadb>=1.0.0
+sentence-transformers>=3.3.0
+scikit-learn>=1.4.0
+langchain-core>=0.3.0   # @tool / Document（langgraph 已传递引入，仅固定）
