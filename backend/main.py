@@ -4,6 +4,7 @@
     uvicorn main:app --host 127.0.0.1 --port 8000
 """
 
+import asyncio
 import hashlib
 import logging
 import re
@@ -12,7 +13,8 @@ from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from backend.config import (
@@ -24,7 +26,7 @@ from backend.config import (
 )
 from backend.database import (
     cleanup_long_term,
-    fetch_history,
+    fetch_history_rows,
     find_long_term_by_hash,
     init_db,
     list_long_term_memories,
@@ -35,6 +37,7 @@ from backend.database import (
 from backend.rag.chroma_store import get_chroma_store
 from backend.rag.chunker import get_chunker
 from backend.rag.embeddings import get_embedder
+from backend.sse import HEARTBEAT, sse_frame
 from backend.workflow import build_workflow
 
 logger = logging.getLogger(__name__)
@@ -90,6 +93,11 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+# 前端第三方库目录（marked / highlight.js / DOMPurify，本地 vendor，离线可用）
+FRONTEND_VENDOR = Path(__file__).resolve().parent.parent / "frontend" / "vendor"
+if FRONTEND_VENDOR.is_dir():
+    app.mount("/vendor", StaticFiles(directory=FRONTEND_VENDOR), name="vendor")
+
 # 前端静态页面路径（backend/../frontend/index.html）
 FRONTEND_INDEX = Path(__file__).resolve().parent.parent / "frontend" / "index.html"
 
@@ -123,16 +131,95 @@ async def chat(req: ChatRequest, request: Request) -> dict:
     return {"response": result.get("ai_response", "")}
 
 
+@app.post("/chat/stream")
+async def chat_stream(req: ChatRequest, request: Request):
+    """SSE 流式对话接口：思考(thinking) → 工具(tool_call/tool_result) → 答案(message) → done。
+
+    与 /chat 共用同一个工作流，区别是：
+      1. 每请求建一个 asyncio.Queue，把 emit 回调经 config.configurable 注入工作流节点；
+      2. 工作流在后台任务里 ainvoke，节点边流式执行边把事件压入队列；
+      3. StreamingResponse 的异步生成器消费队列，逐帧 `event:…/data:…` 下发；
+      4. 图正常跑完推 done；异常推 error+done 而非断开；客户端断开则取消后台任务。
+    心跳：队列超过 15s 无事件（长工具/长延迟）时下发 SSE 注释帧保活，不改事件契约。
+    """
+    queue: asyncio.Queue = asyncio.Queue()
+
+    async def emit(event: str, payload: dict) -> None:
+        await queue.put((event, payload))
+
+    # 每请求独立 emitter；不经 state，避免污染可序列化状态
+    run_config = {"configurable": {"emit": emit}}
+
+    async def run_graph() -> None:
+        """驱动工作流；无论成败都以 error(+done) 或 done 收尾，保证流不悬空。"""
+        try:
+            result = await request.app.state.workflow.ainvoke(
+                {"user_message": req.message}, config=run_config
+            )
+            await emit("done", {"response": result.get("ai_response", "")})
+        except asyncio.CancelledError:
+            raise  # 客户端断开：取消向上传播，让工具/LLM 调用一并停止
+        except Exception as exc:
+            logger.exception("chat/stream 工作流执行失败")
+            await emit("error", {"message": str(exc)})
+            await emit("done", {"response": ""})
+
+    task = asyncio.create_task(run_graph())
+
+    async def event_source():
+        try:
+            while True:
+                try:
+                    event, payload = await asyncio.wait_for(queue.get(), timeout=15.0)
+                except asyncio.TimeoutError:
+                    yield HEARTBEAT  # 长工具/长延迟期间的保活注释帧
+                    continue
+                yield sse_frame(event, payload)
+                if event == "done":
+                    break
+        finally:
+            # 客户端断开 / 生成器提前退出时取消后台图任务，避免孤立请求继续跑
+            if not task.done():
+                task.cancel()
+                try:
+                    await task
+                except Exception:
+                    pass
+
+    return StreamingResponse(
+        event_source(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",  # 关闭反向代理缓冲，保证逐字下发
+        },
+    )
+
+
 @app.get("/history")
 def chat_history(limit: int = Query(30, ge=1, le=200)) -> list:
-    """最近对话记录，供前端离开/返回页面后恢复聊天历史（展示用）。
+    """最近对话记录，供前端刷新后恢复聊天历史（含思考/工具过程，结构化还原）。
 
-    limit 以「轮」计（1 轮 = 用户+AI 一条记录）；过滤掉空内容（如空 AI 回复），
-    避免前端渲染出空白气泡。返回 [{role, content}, ...]，role 为 user/assistant。
+    limit 以「轮」计（1 轮 = 用户 + AI 一条记录）；过滤掉没有有效回复的行。
+    返回每轮一个对象，process_trace 为 null（老数据）或事件数组：
+        [
+            {"user_message": "...", "assistant_message": "...",
+             "process_trace": [...] | None, "created_at": "..."},
+            ...
+        ]
     """
     return [
-        m for m in fetch_history(limit)
-        if (m.get("content") or "").strip()
+        {
+            "user_message": row["user_message"],
+            "assistant_message": row["assistant_message"],
+            "process_trace": row["process_trace"],
+            "created_at": row["created_at"].isoformat()
+            if row["created_at"] is not None
+            else None,
+        }
+        for row in fetch_history_rows(limit)
+        if (row["assistant_message"] or "").strip()
     ]
 
 

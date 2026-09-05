@@ -4,6 +4,26 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>AI 陪伴</title>
+  <!-- 第三方库：本地 vendor（marked / DOMPurify / highlight.js），离线可用 -->
+  <link rel="stylesheet" href="/vendor/github.min.css">
+  <script src="/vendor/marked.min.js"></script>
+  <script src="/vendor/purify.min.js"></script>
+  <script src="/vendor/highlight.min.js"></script>
+  <script src="/vendor/languages/python.min.js"></script>
+  <script src="/vendor/languages/javascript.min.js"></script>
+  <script src="/vendor/languages/typescript.min.js"></script>
+  <script src="/vendor/languages/json.min.js"></script>
+  <script src="/vendor/languages/bash.min.js"></script>
+  <script src="/vendor/languages/sql.min.js"></script>
+  <script src="/vendor/languages/xml.min.js"></script>
+  <script src="/vendor/languages/css.min.js"></script>
+  <script src="/vendor/languages/cpp.min.js"></script>
+  <script src="/vendor/languages/java.min.js"></script>
+  <script src="/vendor/languages/go.min.js"></script>
+  <script src="/vendor/languages/rust.min.js"></script>
+  <script src="/vendor/languages/markdown.min.js"></script>
+  <script src="/vendor/languages/yaml.min.js"></script>
+  <script src="/vendor/languages/diff.min.js"></script>
   <style>
     :root {
       /* ── 暖黄色系配色 ── */
@@ -91,6 +111,7 @@
     }
     .row.user .bubble { background: var(--card-user); border-bottom-right-radius: 4px; }
     .row.ai   .bubble { background: var(--card-ai);   border-bottom-left-radius: 4px; }
+    .stream-bubble { max-width: 78%; }   /* 流式消息包含思考/工具，略放宽 */
 
     /* 打字中动画：三个跳动小点 */
     .typing { display: inline-flex; gap: 4px; padding: 5px 2px; }
@@ -112,6 +133,106 @@
       border-radius: 10px;
       animation: fadeIn .3s ease;
     }
+
+    /* ── 思考面板（DeepSeek 风格：灰底小字、默认折叠、可展开） ── */
+    .think-panel {
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      background: rgba(255, 252, 244, .6);
+    }
+    .think-panel summary {
+      cursor: pointer;
+      padding: 6px 10px;
+      font-size: 13px;
+      color: var(--accent);
+      font-weight: 600;
+      user-select: none;
+      list-style: none;              /* 去掉浏览器默认三角 */
+    }
+    .think-panel summary::-webkit-details-marker { display: none; }
+    .think-panel summary::after { content: "▸"; float: right; color: var(--text-muted); font-size: 11px; }
+    .think-panel[open] summary::after { content: "▾"; }
+    .think-body {
+      padding: 2px 12px 10px;
+      font-size: 13px;
+      line-height: 1.6;
+      color: var(--text-muted);
+      white-space: pre-wrap;
+      word-break: break-word;
+      max-height: 300px;
+      overflow: auto;
+    }
+
+    /* ── 流式气泡：思考 / 工具 / 答案按到达时序纵向排列（思考多轮则出现多个面板） ── */
+    .stream-flow { display: flex; flex-direction: column; gap: 8px; }
+
+    /* ── 工具调用卡片 ── */
+    .tool-card {
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      background: #FFFDF6;
+      font-size: 13px;
+      padding: 6px 0;
+    }
+    .tool-card .tool-title {
+      padding: 0 10px 4px;
+      color: var(--accent-hover);
+      font-weight: 600;
+      font-size: 13px;
+    }
+    .tool-card .tool-label { padding: 4px 10px 0; color: var(--text-muted); font-size: 11px; }
+    .tool-card pre {
+      margin: 0;
+      padding: 4px 12px 6px;
+      overflow: auto;
+      max-height: 220px;
+      white-space: pre-wrap;
+      word-break: break-word;
+      color: var(--text);
+      font-size: 12.5px;
+    }
+
+    /* ── 最终答案（Markdown 渲染区）── */
+    .answer.md { white-space: normal; }
+    .answer.md * { white-space: normal; }
+    .answer.md > *:first-child { margin-top: 0; }
+    .answer.md > *:last-child { margin-bottom: 0; }
+    .answer.md p { margin: .45em 0; }
+    .answer.md h1, .answer.md h2, .answer.md h3,
+    .answer.md h4, .answer.md h5, .answer.md h6 { margin: .7em 0 .4em; line-height: 1.3; }
+    .answer.md ul, .answer.md ol { margin: .4em 0; padding-left: 1.5em; }
+    .answer.md pre {
+      background: #FFF8EA;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px;
+      overflow: auto;
+      font-size: 13px;
+      line-height: 1.45;
+      margin: .5em 0;
+    }
+    .answer.md pre code { background: transparent; padding: 0; font-size: inherit; }
+    .answer.md code {
+      font-family: ui-monospace, Consolas, "Courier New", monospace;
+      font-size: .92em;
+    }
+    .answer.md :not(pre) > code {
+      background: #F3E7CE;
+      padding: .1em .35em;
+      border-radius: 6px;
+    }
+    .answer.md table { border-collapse: collapse; margin: .5em 0; }
+    .answer.md th, .answer.md td { border: 1px solid var(--border); padding: 4px 8px; text-align: left; }
+    .answer.md th { background: rgba(201, 130, 46, .08); }
+    .answer.md blockquote {
+      border-left: 3px solid var(--accent-soft);
+      margin: .5em 0;
+      padding: .1em .9em;
+      color: var(--text-muted);
+    }
+    .answer.md a { color: var(--accent); }
+    .answer.md img { max-width: 100%; border-radius: 8px; }
+    .answer.md hr { border: none; border-top: 1px solid var(--border); margin: .8em 0; }
 
     @keyframes fadeIn {
       from { opacity: 0; transform: translateY(8px); }
@@ -196,91 +317,216 @@
   </footer>
 
   <script>
-    // ── 可配置项：后端 API 地址（避免硬编码，方便切换环境） ──
+    // ── 可配置项：后端 API 地址 ──
     const API_BASE_URL = "http://127.0.0.1:8000";
 
     const messagesEl = document.getElementById("messages");
     const inputEl = document.getElementById("input");
     const sendBtn = document.getElementById("send");
 
-    // ── 聊天历史：localStorage 本地快照 + MySQL(/history) 兜底恢复 ──
-    // 这样在 / 与 /memory 之间切换、或按 F5 刷新时，历史不再丢失。
-    const STORAGE_KEY = "ai_chat_history_v1";   // 变量名避开 window.history，取名 chatLog
-    let chatLog = [];                            // [{role:"user"|"ai", text}, ...]
+    // ── 聊天历史：localStorage 本地快照(v2，带 trace) + 旧 v1 兼容 + MySQL(/history) 兜底 ──
+    const STORAGE_KEY = "ai_chat_history_v2";
+    const LEGACY_STORAGE_KEY = "ai_chat_history_v1";
+    // 条目：{role:"user", text} | {role:"ai", text(最终答案), trace?(该轮过程数组)}
+    // trace 每项：{kind:"reasoning", text} | {kind:"think_text", text}（工具轮前置正文，非最终答案）
+    //           | {kind:"tool_call", name, arguments} | {kind:"tool_result", name, output}
+    //           （与后端 process_trace 同 schema）
+    let chatLog = [];
 
-    // 纯 DOM 渲染一条气泡（不落库），供渲染与启动恢复共用
-    function renderBubble(role, text) {
+    // ── Markdown 渲染：marked → DOMPurify → (可选) hljs 高亮 ──
+    if (window.marked) marked.use({ breaks: true });   // 单换行也分段，更贴近聊天排版
+
+    function renderMarkdownInto(el, mdText, withHighlight) {
+      let html = mdText || "";
+      if (window.marked) html = marked.parse(html);
+      if (window.DOMPurify) html = DOMPurify.sanitize(html);
+      el.innerHTML = html;
+      if (withHighlight && window.hljs) {
+        el.querySelectorAll("pre code").forEach((b) => {
+          try { hljs.highlightElement(b); } catch (e) { /* 个别语法失败不影响渲染 */ }
+        });
+      }
+    }
+
+    // 用户消息：纯文本
+    function renderUserBubble(text) {
       const row = document.createElement("div");
-      row.className = "row " + role;
+      row.className = "row user";
       const bubble = document.createElement("div");
       bubble.className = "bubble";
       bubble.textContent = text;
       row.appendChild(bubble);
       messagesEl.appendChild(row);
       scrollToBottom();
-      return row;
     }
 
-    // 新增一条消息气泡：渲染 + 记入本地历史并落盘
-    function addMessage(role, text) {
-      renderBubble(role, text);
-      chatLog.push({ role: role, text: text });
+    // 把一段 trace（localStorage v2 / 后端 process_trace 统一 schema）按序重建为 DOM：
+    // 连续 reasoning 合成一个「默认折叠」思考面板（遇工具则另开下一面板），
+    // tool_call 建卡、tool_result 填结果（FIFO），与实时 onEvent 的 DOM 结构一致。
+    function appendTraceToFlow(flow, trace) {
+      let openBody = null;          // 当前正在累积文本的思考面板体
+      let panelCount = 0;           // 思考面板计数（用于“第 N 轮”标签）
+      const pendingResults = [];    // 等待 tool_result 填写的卡片结果节点（FIFO）
+      for (const e of trace || []) {
+        if (!e || typeof e !== "object") continue;
+        const kind = e.kind;
+        if (kind === "reasoning" && e.text) {
+          if (!openBody) {
+            panelCount += 1;
+            const panel = document.createElement("details");
+            panel.className = "think-panel";      // 无 open 属性 → 默认折叠
+            const summary = document.createElement("summary");
+            summary.textContent =
+              panelCount === 1 ? "已深度思考" : `已深度思考（第 ${panelCount} 轮）`;
+            const body = document.createElement("div");
+            body.className = "think-body";
+            panel.appendChild(summary);
+            panel.appendChild(body);
+            flow.appendChild(panel);
+            openBody = body;
+          }
+          openBody.textContent += e.text;
+        } else if (kind === "think_text" && e.text) {
+          // 工具轮前置正文：独立文本块，按序落在推理面板之后、工具卡之前（与实时观感一致）
+          openBody = null;
+          const md = document.createElement("div");
+          md.className = "answer md";
+          flow.appendChild(md);
+          renderMarkdownInto(md, e.text, false);
+        } else if (kind === "tool_call") {
+          openBody = null;                          // 工具分隔 → 下次 reasoning 另开面板
+          const card = document.createElement("div");
+          card.className = "tool-card";
+          const title = document.createElement("div");
+          title.className = "tool-title";
+          title.textContent = "🔧 " + (e.name || "工具");
+          const argsLabel = document.createElement("div");
+          argsLabel.className = "tool-label";
+          argsLabel.textContent = "参数";
+          const args = document.createElement("pre");
+          args.textContent = JSON.stringify(e.arguments || {}, null, 2);
+          const resLabel = document.createElement("div");
+          resLabel.className = "tool-label";
+          resLabel.textContent = "结果";
+          const res = document.createElement("pre");
+          res.textContent = "运行中…";
+          card.appendChild(title);
+          card.appendChild(argsLabel); card.appendChild(args);
+          card.appendChild(resLabel); card.appendChild(res);
+          flow.appendChild(card);
+          pendingResults.push(res);
+        } else if (kind === "tool_result") {
+          openBody = null;
+          const res = pendingResults.shift();
+          if (res) res.textContent = e.output != null ? e.output : "";
+        }
+      }
+    }
+
+    // 历史恢复 / 非流式 AI 消息：有 trace 则先重放思考面板与工具卡，再渲染 Markdown 答案；
+    // 无 trace（老数据 / 欢迎语）则只渲染答案（同样落在 stream-flow 里，观感一致）。
+    function renderStoredAiEntry(entry) {
+      const row = document.createElement("div");
+      row.className = "row ai";
+      const bubble = document.createElement("div");
+      bubble.className = "bubble stream-bubble";
+      const flow = document.createElement("div");
+      flow.className = "stream-flow";
+      bubble.appendChild(flow);
+      row.appendChild(bubble);
+
+      const trace = Array.isArray(entry && entry.trace) ? entry.trace : null;
+      if (trace && trace.length) appendTraceToFlow(flow, trace);
+
+      const text = (entry && entry.text) || "";
+      if (text.trim()) {
+        const md = document.createElement("div");
+        md.className = "answer md";
+        flow.appendChild(md);
+        renderMarkdownInto(md, text, true);      // 恢复为静态内容，可直接高亮
+      }
+      messagesEl.appendChild(row);
+      scrollToBottom();
+    }
+
+    // 新增用户消息：渲染 + 记入本地历史并落盘
+    function addUserMessage(text) {
+      renderUserBubble(text);
+      chatLog.push({ role: "user", text: text });
       saveHistory();
     }
 
-    // 把当前会话快照写入 localStorage
     function saveHistory() {
       try {
         localStorage.setItem(STORAGE_KEY, JSON.stringify(chatLog));
       } catch (e) {
-        // 隐私模式 / 超限等异常静默忽略，不影响聊天
+        // 隐私模式 / 超限等异常静默忽略
       }
     }
 
-    // 启动恢复历史：优先 localStorage（即时），没有时向后端 /history 兜底
+    // 启动恢复历史：优先 localStorage v2（含 trace）→ 旧 v1 兼容 → 后端 /history（结构化行）。
+    // 带 trace 的 AI 条目会重放出思考面板与工具卡（与实时观感一致）。
+    function restoreLogEntry(m) {
+      if (!m || !m.role || typeof m.text !== "string") return;
+      if (m.role === "user") renderUserBubble(m.text);
+      else if (m.role === "ai") renderStoredAiEntry({ text: m.text, trace: m.trace });
+    }
+
     async function restoreHistory() {
       let saved = null;
       try {
         saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || "null");
-      } catch (e) { /* 数据损坏时忽略 */ }
+      } catch (e) { /* 忽略损坏数据 */ }
 
       if (Array.isArray(saved) && saved.length > 0) {
         chatLog = saved;
-        for (const m of saved) {
-          if (m && (m.role === "user" || m.role === "ai") && typeof m.text === "string") {
-            renderBubble(m.role, m.text);
-          }
-        }
+        saved.forEach(restoreLogEntry);
       } else {
-        // localStorage 无数据（换了浏览器 / 清了站点数据）→ 从数据库拉最近对话
+        // 旧 v1 快照（无 trace）作为纯文本兜底
+        let legacy = null;
         try {
-          const resp = await fetch(API_BASE_URL + "/history?limit=50");
-          if (resp.ok) {
-            const list = await resp.json();      // [{role:"user"/"assistant", content}, ...]
-            if (Array.isArray(list)) {
-              for (const it of list) {
-                const content = (it && it.content) || "";
-                if (!content.trim()) continue;
-                const role = it.role === "assistant" ? "ai" : "user";
-                renderBubble(role, content);
-                chatLog.push({ role: role, text: content });
+          legacy = JSON.parse(localStorage.getItem(LEGACY_STORAGE_KEY) || "null");
+        } catch (e) { /* 忽略损坏数据 */ }
+        if (Array.isArray(legacy) && legacy.length > 0) {
+          chatLog = [];
+          legacy.forEach((m) => {
+            if (!m || !m.role || typeof m.text !== "string") return;
+            if (m.role === "user") { renderUserBubble(m.text); chatLog.push({ role: "user", text: m.text }); }
+            else if (m.role === "ai") { renderStoredAiEntry({ text: m.text }); chatLog.push({ role: "ai", text: m.text }); }
+          });
+          saveHistory();
+        } else {
+          // 服务端 /history：每行 = 用户 + AI（附 process_trace），结构化还原
+          try {
+            const resp = await fetch(API_BASE_URL + "/history?limit=50");
+            if (resp.ok) {
+              const rows = await resp.json();
+              if (Array.isArray(rows)) {
+                chatLog = [];
+                for (const r of rows) {
+                  if (!r) continue;
+                  const u = (r.user_message || "").trim();
+                  const a = (r.assistant_message || "").trim();
+                  if (u) { renderUserBubble(u); chatLog.push({ role: "user", text: u }); }
+                  if (a) {
+                    renderStoredAiEntry({ text: a, trace: r.process_trace });
+                    chatLog.push({ role: "ai", text: a, trace: r.process_trace || undefined });
+                  }
+                }
+                if (chatLog.length) saveHistory();
               }
-              saveHistory();   // 兜底结果也缓存进本地，下次直接秒开
             }
-          }
-        } catch (e) {
-          // 后端未启动等：保持空白，交给欢迎语兜底
+          } catch (e) { /* 后端未启动：留给欢迎语兜底 */ }
         }
       }
 
-      // 两种来源都为空时才显示欢迎语（纯 UI，不写入 chatLog）
       if (!messagesEl.querySelector(".row")) {
-        renderBubble("ai", "你好呀有什么想聊的吗？");
+        renderStoredAiEntry({ text: "你好呀，有什么想聊的吗？" });
       }
       scrollToBottom();
     }
 
-    // 显示「AI 正在输入…」的三个跳动点
+    // 打字中动画
     function showTyping() {
       const row = document.createElement("div");
       row.className = "row ai";
@@ -292,7 +538,6 @@
       messagesEl.appendChild(row);
       scrollToBottom();
     }
-
     function hideTyping() {
       const row = document.getElementById("typing-row");
       if (row) row.remove();
@@ -311,55 +556,333 @@
       messagesEl.scrollTop = messagesEl.scrollHeight;
     }
 
-    // 发送期间禁用输入框与按钮，防止重复提交
+    // ── 流式跟随：只在用户位于底部时才自动下滚；用户一上拉就停，回到底部才恢复 ──
+    // 程序化滚动只会把页面滚到底（gap≈0），所以 gap 明显变大必然来自用户主动上拉。
+    let followBottom = true;
+    function bottomGap() {
+      return messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight;
+    }
+    messagesEl.addEventListener("scroll", () => {
+      const g = bottomGap();
+      if (g < 6) followBottom = true;
+      else if (g > 16) followBottom = false;
+    }, { passive: true });
+    messagesEl.addEventListener("wheel", (e) => {
+      if (e.deltaY < 0) followBottom = false;          // 用户上滚：立即停，不等 scroll 事件
+      else if (bottomGap() < 6) followBottom = true;   // 已滚回底部：恢复跟随
+    }, { passive: true });
+    function followBottomIfNeeded() {
+      if (followBottom) scrollToBottom();
+    }
+
     function setSending(sending) {
       inputEl.disabled = sending;
       updateSendState();
     }
-
-    // 按钮状态：无内容或发送中时置灰
     function updateSendState() {
       const hasText = inputEl.value.trim().length > 0;
       sendBtn.disabled = !hasText || inputEl.disabled;
     }
-
-    // 输入框自适应高度
     function autoResize() {
       inputEl.style.height = "auto";
       inputEl.style.height = Math.min(inputEl.scrollHeight, 140) + "px";
+    }
+
+    // ── SSE：fetch POST 流式读取（手写 text/event-stream 解析） ──
+    // 每帧 `event: X\ndata: <JSON>\n\n`；`:` 开头为心跳注释，忽略。
+    // callbacks: { event(name, data), done(data), close(), fail(msg) }
+    function streamRead(url, body, callbacks) {
+      const ctrl = new AbortController();
+      (async () => {
+        const resp = await fetch(url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+          signal: ctrl.signal,
+        });
+        if (!resp.ok || !resp.body) throw new Error("后端返回错误：" + resp.status);
+
+        const reader = resp.body.getReader();
+        const dec = new TextDecoder("utf-8");
+        let buf = "";
+        let frameEvent = "";
+        let dataLines = [];
+
+        const dispatch = () => {
+          const dataStr = dataLines.join("\n");
+          dataLines = [];
+          const evName = frameEvent || "message";
+          frameEvent = "";
+          if (!dataStr) return;
+          let data;
+          try { data = JSON.parse(dataStr); } catch (e) { return; }
+          if (evName === "done") callbacks.done(data);
+          else callbacks.event(evName, data);
+        };
+
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buf += dec.decode(value, { stream: true });
+          let idx;
+          while ((idx = buf.indexOf("\n\n")) >= 0) {
+            const raw = buf.slice(0, idx);
+            buf = buf.slice(idx + 2);
+            for (const line of raw.split("\n")) {
+              if (!line || line.startsWith(":")) continue;          // 心跳注释
+              if (line.startsWith("event:")) frameEvent = line.slice(6).trim();
+              else if (line.startsWith("data:")) dataLines.push(line.slice(5).trim());
+            }
+            dispatch();
+          }
+        }
+        callbacks.close(false);   // 传输自然结束但未见 done
+      })().catch((e) => {
+        if (e.name === "AbortError") callbacks.close(true);
+        else callbacks.fail(e.message);
+      });
+      return ctrl;
+    }
+
+    // ── 一轮流式 AI 回答 ──
+    let activeAbort = null;
+
+    function startAiStream(text) {
+      const turn = {
+        aiText: "",
+        bubble: null, flow: null,
+        phase: "",             // 当前子阶段："" | "think" | "tool" | "answer"
+        activeThinkBody: null, // 正在接收文本的思考面板体
+        answerWrap: null,
+        needsNewText: false,   // 下一段 message 须另开文本节点（工具后的最终答案，区别于前置正文）
+        pendingCards: [],      // 等待 tool_result 填写的卡片结果节点（FIFO）
+        thinkRounds: 0,
+        trace: [],             // 本轮过程记录（与后端 process_trace 同 schema），随 AI 条目入本地历史
+        curReasoning: "",      // 当前思考面板正在累积的推理文本（转场时归档进 trace）
+        mdRaf: 0,
+        finalized: false,
+      };
+
+      function ensureBubble() {
+        if (turn.bubble) return turn.bubble;
+        hideTyping();
+        const row = document.createElement("div");
+        row.className = "row ai";
+        const bubble = document.createElement("div");
+        bubble.className = "bubble stream-bubble";
+        const flow = document.createElement("div");
+        flow.className = "stream-flow";          // 思考/工具/答案按到达时序依次追加
+        bubble.appendChild(flow);
+        row.appendChild(bubble);
+        messagesEl.appendChild(row);
+        turn.bubble = bubble;
+        turn.flow = flow;
+        return bubble;
+      }
+
+      // 把当前思考面板的推理文本归档进 trace（推理通常长，逐块入 trace 会碎成几十条；
+      // 在一轮结束时整段归档，与后端 process_trace 的单条 reasoning 保持一致）
+      function flushReasoning() {
+        if (turn.curReasoning) {
+          turn.trace.push({ kind: "reasoning", text: turn.curReasoning });
+          turn.curReasoning = "";
+        }
+      }
+
+      // 一轮深度思考开始：新开一个独立面板（默认折叠），与上一轮思考互不混叠
+      function openThinkPanel() {
+        ensureBubble();
+        turn.thinkRounds += 1;
+        turn.curReasoning = "";   // 新面板独立累积
+        const panel = document.createElement("details");
+        panel.className = "think-panel";          // 无 open 属性 → 默认折叠
+        const summary = document.createElement("summary");
+        summary.textContent =
+          turn.thinkRounds === 1 ? "已深度思考" : `已深度思考（第 ${turn.thinkRounds} 轮）`;
+        const body = document.createElement("div");
+        body.className = "think-body";
+        panel.appendChild(summary);
+        panel.appendChild(body);
+        turn.flow.appendChild(panel);
+        turn.activeThinkBody = body;
+        turn.phase = "think";
+        return body;
+      }
+
+      // 新开一个独立文本节点（前置正文 / 最终答案各占一个），并设为当前渲染目标。
+      function openAnswerSegment() {
+        ensureBubble();
+        flushReasoning();      // 思考阶段结束：先把推理归档，再开文本区
+        const answer = document.createElement("div");
+        answer.className = "answer md";
+        turn.flow.appendChild(answer);
+        turn.answerWrap = answer;
+        turn.aiText = "";       // 只清渲染游标；调用方会在其后把新正文累加进来
+        turn.needsNewText = false;
+        turn.phase = "answer";
+        return turn.answerWrap;
+      }
+
+      function ensureAnswer() {
+        ensureBubble();
+        if (!turn.answerWrap || turn.needsNewText) return openAnswerSegment();
+        turn.phase = "answer";
+        return turn.answerWrap;
+      }
+
+      function renderAnswer(withHighlight) {
+        if (turn.answerWrap && turn.aiText) {
+          renderMarkdownInto(turn.answerWrap, turn.aiText, withHighlight);
+        }
+        followBottomIfNeeded();
+      }
+      function scheduleAnswer() {
+        if (turn.mdRaf) return;
+        turn.mdRaf = requestAnimationFrame(() => {
+          turn.mdRaf = 0;
+          renderAnswer(false);     // 流式期间不跑 hljs，避免半截代码块反复高亮闪烁
+        });
+      }
+
+      // 唯一收尾：提交一次历史、结束输入锁定
+      function finalizeTurn() {
+        if (turn.finalized) return;
+        turn.finalized = true;
+        if (turn.mdRaf) { cancelAnimationFrame(turn.mdRaf); turn.mdRaf = 0; }
+        hideTyping();
+        flushReasoning();      // 若结尾只剩推理（如中断在工具前），也归档，保证刷新可还原
+        if (turn.aiText) {
+          ensureAnswer();
+          renderAnswer(true);      // 结束（done/断流）后再统一高亮代码块
+        } else if (!turn.bubble) {
+          ensureBubble();          // 完全空回复也留个气泡位，避免“无任何反馈”
+        }
+        const aiEntry = { role: "ai", text: turn.aiText || "（空回复）" };
+        if (turn.trace.length) aiEntry.trace = turn.trace.slice();
+        chatLog.push(aiEntry);
+        saveHistory();
+        setSending(false);
+        activeAbort = null;
+        followBottomIfNeeded();
+        inputEl.focus();
+      }
+
+      const onEvent = (name, d) => {
+        switch (name) {
+          case "thinking": {
+            const text = d && d.text;
+            if (text) {
+              if (turn.phase !== "think") openThinkPanel();  // 工具/答案之后又来思考 → 新面板，不并入上一轮
+              turn.curReasoning += text;
+              turn.activeThinkBody.textContent += text;
+              followBottomIfNeeded();
+            }
+            break;
+          }
+          case "tool_call": {
+            flushReasoning();          // 本轮推理结束：归档后再记工具调用
+            // 若工具前已流了一段正文（“前置正文/narration”），它不是最终答案：归档进
+            // trace(think_text) 并从 aiText 清空（其 DOM 节点保留为工具卡前的独立文本块）。
+            if (turn.aiText) {
+              turn.trace.push({ kind: "think_text", text: turn.aiText });
+              turn.aiText = "";
+            }
+            turn.needsNewText = true;  // 之后到来的 message 另开文本节点（最终答案候选）
+            turn.trace.push({
+              kind: "tool_call",
+              name: (d && d.name) || "",
+              arguments: (d && d.arguments) || {},
+            });
+            ensureBubble();
+            const card = document.createElement("div");
+            card.className = "tool-card";
+            const title = document.createElement("div");
+            title.className = "tool-title";
+            title.textContent = "🔧 " + ((d && d.name) || "工具");
+            const argsLabel = document.createElement("div");
+            argsLabel.className = "tool-label";
+            argsLabel.textContent = "参数";
+            const args = document.createElement("pre");
+            args.textContent = JSON.stringify((d && d.arguments) || {}, null, 2);
+            const resLabel = document.createElement("div");
+            resLabel.className = "tool-label";
+            resLabel.textContent = "结果";
+            const res = document.createElement("pre");
+            res.textContent = "运行中…";
+            card.appendChild(title);
+            card.appendChild(argsLabel); card.appendChild(args);
+            card.appendChild(resLabel); card.appendChild(res);
+            turn.flow.appendChild(card);              // 按到达时序排在本轮思考之后
+            turn.pendingCards.push(res);
+            turn.phase = "tool";                       // 本轮思考结束
+            followBottomIfNeeded();
+            break;
+          }
+          case "tool_result": {
+            turn.trace.push({
+              kind: "tool_result",
+              name: (d && d.name) || "",
+              output: (d && d.output != null) ? d.output : "",
+            });
+            const el = turn.pendingCards.shift();
+            if (el) el.textContent = (d && d.output != null) ? d.output : "";
+            followBottomIfNeeded();
+            break;
+          }
+          case "message": {
+            if (d && d.text) {
+              ensureAnswer();      // 需开新节点时（首个文本 / 工具后）先开好并清空 aiText 游标
+              turn.aiText += d.text;
+              scheduleAnswer();
+            }
+            break;
+          }
+          case "error": {
+            if (turn.aiText) renderAnswer(false);
+            showError("回答中断：" + ((d && d.message) || "未知错误"));
+            break;
+          }
+        }
+      };
+
+      const ctrl = streamRead(API_BASE_URL + "/chat/stream", { message: text }, {
+        event: onEvent,
+        done: () => finalizeTurn(),
+        close: () => { if (!turn.finalized) finalizeTurn(); },   // 断流/中止：保留已收内容
+        fail: (msg) => {
+          if (turn.finalized) return;
+          showError("请求失败：" + msg);
+          finalizeTurn();
+        },
+      });
+      activeAbort = ctrl;
+      return ctrl;
     }
 
     async function sendMessage() {
       const text = inputEl.value.trim();
       if (!text || inputEl.disabled) return;
 
-      // 1. 用户消息立即上屏，清空输入并禁用
-      addMessage("user", text);
+      addUserMessage(text);          // 用户消息立即上屏 + 记入本地
       inputEl.value = "";
       autoResize();
       setSending(true);
 
-      // 2. 显示加载动画
-      showTyping();
-
+      showTyping();                  // 先显示加载动画，首帧到达即被真实气泡替换
       try {
-        const resp = await fetch(API_BASE_URL + "/chat", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ message: text }),
-        });
-        if (!resp.ok) throw new Error("后端返回错误：" + resp.status);
-        const data = await resp.json();
-        hideTyping();
-        addMessage("ai", data.response || "（空回复）");
+        startAiStream(text);
       } catch (err) {
         hideTyping();
         showError("请求失败，请确认后端已启动：" + err.message);
-      } finally {
         setSending(false);
         inputEl.focus();
       }
     }
+
+    // 页面离开时中止在途 SSE（服务端随之取消后台图任务）
+    window.addEventListener("beforeunload", () => {
+      if (activeAbort) activeAbort.abort();
+    });
 
     // Enter 发送 / Shift+Enter 换行
     inputEl.addEventListener("keydown", (e) => {
@@ -368,15 +891,12 @@
         sendMessage();
       }
     });
-
     inputEl.addEventListener("input", () => {
       updateSendState();
       autoResize();
     });
-
     sendBtn.addEventListener("click", sendMessage);
 
-    // 启动时恢复聊天历史（异步：localStorage → /history 兜底 → 欢迎语）
     restoreHistory();
   </script>
 </body>

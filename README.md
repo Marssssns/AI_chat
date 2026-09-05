@@ -1,10 +1,10 @@
-# AI 陪伴宠物对话系统
+# AI 陪伴对话系统
 
-基于 **LangGraph** 的 AI 陪伴宠物对话系统，实现用户与 AI 之间的实时对话。前端为纯 HTML/CSS/JS 的简洁对话框（暖黄色系，参考 DeepSeek 对话框布局），后端为 **FastAPI + LangGraph** 工作流。
+基于 **LangGraph** 的 AI 陪伴对话系统，实现用户与 AI 之间的实时对话。前端为纯 HTML/CSS/JS 的简洁对话框（暖黄色系，参考 DeepSeek 对话框布局），后端为 **FastAPI + LangGraph** 工作流。
 
 > 说明：仅前端视觉风格参考 DeepSeek 官网，后端采用 LangGraph 独立实现，与 DeepSeek 官方无关。
 
-这是 **AI 陪伴宠物「朝武芳乃」** 的对话系统，后端基于 **LangGraph + FastAPI**，前端为纯 HTML/CSS/JS 单页（暖黄色系）。除短期对话记忆（MySQL `conversation_history`）外，新增 **RAG 长期记忆系统**：通过语义分块 + Chroma 向量库存储「值得长期记住的知识」，AI 在对话中通过真实函数调用自主检索并引用来源。
+这是 **AI「朝武芳乃」** 的对话系统，后端基于 **LangGraph + FastAPI**，前端为纯 HTML/CSS/JS 单页（暖黄色系）。除短期对话记忆（MySQL `conversation_history`）外，新增 **RAG 长期记忆系统**：通过语义分块 + Chroma 向量库存储「值得长期记住的知识」，AI 在对话中通过真实函数调用自主检索并引用来源。
 
 ## 目录结构
 

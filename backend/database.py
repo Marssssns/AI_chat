@@ -6,7 +6,7 @@
 
 from datetime import datetime, timedelta
 
-from sqlalchemy import JSON, BigInteger, Column, DateTime, Integer, String, Text, create_engine
+from sqlalchemy import JSON, BigInteger, Column, DateTime, Integer, String, Text, create_engine, inspect, text
 from sqlalchemy.dialects.mysql import LONGTEXT, TINYINT
 from sqlalchemy.orm import declarative_base, sessionmaker
 from sqlalchemy.sql import func
@@ -35,7 +35,10 @@ class ConversationHistory(Base):
     id = Column(BigInteger, primary_key=True, autoincrement=True)
     is_active = Column(TINYINT, nullable=False, default=1, comment="是否使用（1=使用，0=废除）")
     user_message = Column(Text, comment="用户输入")
-    assistant_message = Column(Text, comment="AI 回复")
+    assistant_message = Column(Text, comment="AI 回复（最终答案）")
+    # 该轮有序过程记录（思考/工具调用/工具结果），供前端刷新还原 + 跨轮工具结果回带；
+    # assistant_message 仍只存最终答案，思考与工具只进此列。
+    process_trace = Column(JSON, nullable=True, comment="本轮过程记录（JSON 数组，见 workflow.trace）")
     created_at = Column(DateTime, nullable=False, server_default=func.now(), comment="入库时间")
     updated_at = Column(DateTime, nullable=False, server_default=func.now(), onupdate=func.now(), comment="更新时间")
 
@@ -63,18 +66,45 @@ class LongTermMemory(Base):
     updated_at = Column(DateTime, nullable=False, server_default=func.now(), onupdate=func.now(), comment="修改时间")
 
 
+def _ensure_process_trace_column() -> None:
+    """给已存在的 conversation_history 表补 process_trace 列（幂等）。
+
+    SQLAlchemy 的 create_all 只建新表、从不改已有表结构，因此补列要走显式
+    ALTER：先查 information_schema，缺列才执行，保证多次启动不重复。
+    老行该列保持 NULL → 前端按纯文本兜底渲染（向后兼容）。
+    """
+    if "conversation_history" not in inspect(engine).get_table_names():
+        return  # 新库：create_all 已带该列
+    col_names = {c["name"] for c in inspect(engine).get_columns("conversation_history")}
+    if "process_trace" in col_names:
+        return
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "ALTER TABLE conversation_history "
+                "ADD COLUMN process_trace JSON NULL COMMENT '本轮过程记录（JSON）'"
+            )
+        )
+
+
 def init_db() -> None:
-    """建表（幂等）。应用启动时调用一次。"""
+    """建表（幂等）+ 已存在表的增量迁移。应用启动时调用一次。"""
     Base.metadata.create_all(bind=engine)
+    _ensure_process_trace_column()
 
 
-def store_conversation(user_msg: str, assistant_msg: str) -> None:
-    """将一轮对话（用户输入 + AI 回复）写入数据库。"""
+def store_conversation(user_msg: str, assistant_msg: str, process_trace: list | None = None) -> None:
+    """将一轮对话（用户输入 + AI 最终回复 + 可选过程记录）写入数据库。
+
+    process_trace 为 workflow 的 trace 列表（有序过程事件），由 JSON 列序列化；
+    为 None（老调用方 / 无过程）时存 NULL。
+    """
     with SessionLocal() as session:
         session.add(
             ConversationHistory(
                 user_message=user_msg,
                 assistant_message=assistant_msg,
+                process_trace=process_trace,
             )
         )
         session.commit()
@@ -108,6 +138,40 @@ def fetch_history(limit: int = 20) -> list:
         messages.append({"role": "user", "content": row.user_message})
         messages.append({"role": "assistant", "content": row.assistant_message})
     return messages
+
+
+def fetch_history_rows(limit: int = 20) -> list:
+    """检索 is_active=1 的最近 limit 轮，返回结构化行（含过程记录），旧 → 新正序。
+
+    返回每轮一个 dict（process_trace 为 JSON 数组或 None）：
+        [
+            {"user_message": "...", "assistant_message": "...",
+             "process_trace": [{...}, ...] | None, "created_at": datetime, "id": int},
+            ...
+        ]
+    供 /history 还原展示，以及 prepare_context 组跨轮对话（需按轮回带工具结果）。
+    """
+    with SessionLocal() as session:
+        rows = (
+            session.query(ConversationHistory)
+            .filter(ConversationHistory.is_active == 1)
+            .order_by(
+                ConversationHistory.created_at.desc(),
+                ConversationHistory.id.desc(),  # 同秒内以 id 兜底，保证顺序稳定
+            )
+            .limit(limit)
+            .all()
+        )
+    return [
+        {
+            "id": row.id,
+            "user_message": row.user_message,
+            "assistant_message": row.assistant_message,
+            "process_trace": row.process_trace,   # JSON 列：SQLAlchemy 反序列化为 list/None
+            "created_at": row.created_at,
+        }
+        for row in reversed(rows)
+    ]
 
 
 # ── 长期记忆表 long_term_memory 的数据访问 ─────────────────────────────
