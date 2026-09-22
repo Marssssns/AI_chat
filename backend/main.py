@@ -8,6 +8,7 @@ import asyncio
 import hashlib
 import logging
 import re
+import secrets
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -25,22 +26,38 @@ from backend.config import (
     RAG_ENABLED,
 )
 from backend.database import (
+    cleanup_file_index,
     cleanup_long_term,
     fetch_history_rows,
+    fetch_turn_user_message,
     find_long_term_by_hash,
     init_db,
     list_long_term_memories,
+    list_sessions,
     reactivate_long_term,
+    rewind_session,
     soft_delete_long_term,
     store_long_term,
 )
-from backend.rag.chroma_store import get_chroma_store
+from backend.rag.chroma_store import SOURCE_TYPE_USER_MEMORY, get_chroma_store
 from backend.rag.chunker import get_chunker
 from backend.rag.embeddings import get_embedder
 from backend.sse import HEARTBEAT, sse_frame
-from backend.workflow import build_workflow
+from backend.workflow import build_workflow, history_file_texts
 
 logger = logging.getLogger(__name__)
+
+# 应用自己的日志（本模块与 backend.* 各模块的 logger.info/warning/exception）默认无处可去：
+# uvicorn 只给自己的 logger 配 handler 且 propagate=False，root 没有 handler，
+# 于是 INFO 被 Python 的 lastResort 兜底（只认 WARNING 及以上）全部丢掉——
+# 启动日志里「工作流构建完成」「长期记忆清理完成」「RAG 模型预热」等一行都看不到。
+# 这里给 root 挂一个 handler，让 backend.* 的日志真正落到 stderr。
+# 不会与 uvicorn 的日志重复：那些 logger 的 propagate 为 False，不会冒泡到 root。
+# basicConfig 在 root 已有 handler 时是空操作，故重复导入不会叠加 handler。
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+)
 
 
 def _preload_rag_models() -> None:
@@ -72,6 +89,17 @@ async def lifespan(app: FastAPI):
     if RAG_ENABLED:
         cleanup_long_term(days=RAG_CLEANUP_DAYS)
         logger.info("长期记忆清理完成（%s 天内软删除记录已物理清除）", RAG_CLEANUP_DAYS)
+
+        # 文件索引 TTL：清掉过期行，并同步清除对应 Chroma 文件块，保持 DB 与向量库一致
+        stale_paths = cleanup_file_index(days=RAG_CLEANUP_DAYS)
+        store = get_chroma_store()
+        for p in stale_paths:
+            try:
+                store.delete_by_where({"file_path": p})
+            except Exception:
+                logger.exception("清理过期文件 Chroma 块失败 file_path=%s", p)
+        if stale_paths:
+            logger.info("文件索引清理完成：%s 天未读的文件已清除 %s 个", RAG_CLEANUP_DAYS, len(stale_paths))
 
     # 编译 LangGraph 工作流（进程启动时编译一次，后续请求复用）
     app.state.workflow = await build_workflow()
@@ -112,6 +140,19 @@ class ChatRequest(BaseModel):
     """前端请求体。"""
 
     message: str
+    # 会话 ID。前端发起新会话时会带一个自己生成的；不带（或空串）则由后端随机生成，
+    # 并通过响应 / SSE 的 session 事件回传，前端据此登记。
+    session_id: str | None = None
+
+
+def _resolve_session_id(raw: str | None) -> str:
+    """规范化会话 ID：去空白；为空则随机生成一个 32 位 hex。
+
+    必须在请求入口就定下来——落库（store_context）与历史检索都要用它，
+    晚于图执行就没意义了。
+    """
+    sid = (raw or "").strip()
+    return sid or secrets.token_hex(16)
 
 
 @app.post("/chat")
@@ -120,51 +161,108 @@ async def chat(req: ChatRequest, request: Request) -> dict:
 
     非流式接口：等待大模型完整生成后一次性返回。
     工作流在启动时（lifespan）异步编译，存放于 request.app.state.workflow。
+    响应同时回带 session_id，供前端登记本次会话。
     """
-    # 1. 创建初始状态
-    initial_state = {"user_message": req.message}
+    session_id = _resolve_session_id(req.session_id)
+
+    # 1. 创建初始状态（session_id 决定历史检索范围与落库归属）
+    initial_state = {"user_message": req.message, "session_id": session_id}
 
     # 2. 异步调用 LangGraph 工作流（内部会组装历史、调用模型、执行 MCP/检索工具、写入历史）
     result = await request.app.state.workflow.ainvoke(initial_state)
 
     # 3. 取出 ai_response 返回
-    return {"response": result.get("ai_response", "")}
+    return {"response": result.get("ai_response", ""), "session_id": session_id}
 
 
-@app.post("/chat/stream")
-async def chat_stream(req: ChatRequest, request: Request):
-    """SSE 流式对话接口：思考(thinking) → 工具(tool_call/tool_result) → 答案(message) → done。
+# 在跑的工作流任务：session_id → asyncio.Task。供 /chat/pause 精确定位要取消的那一个。
+# 前端一个会话同时只跑一轮（生成期间输入框被冻结），故按 session_id 建键足够。
+# 用 setdefault/直接赋值而非加锁：单线程事件循环里 dict 操作是原子的。
+_RUNNING: dict[str, asyncio.Task] = {}
+# 被用户**主动**暂停的会话。run_graph 靠它区分「用户点暂停」（要推收尾事件、正常结束）
+# 与「客户端断开」（没人收了，直接让取消向上传播）。
+_PAUSED: set[str] = set()
 
-    与 /chat 共用同一个工作流，区别是：
+
+async def _stream_workflow(request: Request, session_id: str, message: str):
+    """SSE 流式跑一轮工作流：/chat/stream、/chat/edit、/chat/regenerate 共用。
+
+    事件契约：session → thinking/tool_call/tool_result/message → done。
+    三者的差别**只在进来之前做了什么**（普通对话什么都不做；修改/重新生成先回退本轮
+    及其之后的历史），从这里往下完全一致，故合并到一处，避免三份雨伞代码各自漂移。
+
+    与 /chat（非流式）共用同一个工作流，流式部分的机制：
       1. 每请求建一个 asyncio.Queue，把 emit 回调经 config.configurable 注入工作流节点；
       2. 工作流在后台任务里 ainvoke，节点边流式执行边把事件压入队列；
       3. StreamingResponse 的异步生成器消费队列，逐帧 `event:…/data:…` 下发；
-      4. 图正常跑完推 done；异常推 error+done 而非断开；客户端断开则取消后台任务。
+      4. 图正常跑完推 done；异常推 error+done 而非断开；客户端断开则取消后台任务；
+         用户暂停推 paused+done（见 run_graph）。
     心跳：队列超过 15s 无事件（长工具/长延迟）时下发 SSE 注释帧保活，不改事件契约。
+
+    首帧固定为 session 事件（图启动前就压入队列）：前端即使后续断流也能拿到会话 ID。
+    done 事件带 row_id（本轮落库的自增 id），前端据此把「修改 / 重新生成」按钮锚定到具体行。
+    paused 也带 row_id，且它非空是有含义的：取消落得太晚、这一轮其实已经落库（见 chat_pause）。
     """
     queue: asyncio.Queue = asyncio.Queue()
 
     async def emit(event: str, payload: dict) -> None:
         await queue.put((event, payload))
 
-    # 每请求独立 emitter；不经 state，避免污染可序列化状态
-    run_config = {"configurable": {"emit": emit}}
+    # 每请求独立 emitter；不经 state，避免污染可序列化状态。
+    # result 是「结果信箱」：store_context 写库后会把 (id, 答案) 投进来，
+    # 使取消路径也能知道这一轮究竟存没存（见 workflow._get_result_sink）。
+    result_box: dict = {}
+    run_config = {"configurable": {"emit": emit, "result": result_box}}
 
     async def run_graph() -> None:
-        """驱动工作流；无论成败都以 error(+done) 或 done 收尾，保证流不悬空。"""
+        """驱动工作流；无论成败都以 error(+done) / paused+done / done 收尾，保证流不悬空。"""
         try:
             result = await request.app.state.workflow.ainvoke(
-                {"user_message": req.message}, config=run_config
+                {"user_message": message, "session_id": session_id},
+                config=run_config,
             )
-            await emit("done", {"response": result.get("ai_response", "")})
+            await emit(
+                "done",
+                {
+                    "response": result.get("ai_response", ""),
+                    "session_id": session_id,
+                    "row_id": result.get("stored_id"),
+                },
+            )
         except asyncio.CancelledError:
-            raise  # 客户端断开：取消向上传播，让工具/LLM 调用一并停止
+            if session_id not in _PAUSED:
+                raise  # 客户端断开：取消向上传播，让工具/LLM 调用一并停止
+            # 用户点了暂停：给前端一个明确的收尾，流不能悬空。
+            # 这里刻意不 await emit——任务正处于被取消状态，await 可能再次被打断；
+            # put_nowait 是同步的，必定送达。之后 return 而非 raise：这次取消是我们
+            # 主动发起的「正常终止」，不是异常。
+            # row_id 取自结果信箱：取消若落在 store_context 之后，这一轮其实已经落库，
+            # 带上 id 前端才能如实告诉用户「存下了」并把按钮挂到那一行，而不是谎报没保存。
+            row_id = result_box.get("stored_id")
+            queue.put_nowait(
+                ("paused", {"session_id": session_id, "row_id": row_id})
+            )
+            queue.put_nowait(
+                (
+                    "done",
+                    {
+                        "response": result_box.get("ai_response", ""),
+                        "session_id": session_id,
+                        "row_id": row_id,
+                        "paused": True,
+                    },
+                )
+            )
         except Exception as exc:
             logger.exception("chat/stream 工作流执行失败")
             await emit("error", {"message": str(exc)})
-            await emit("done", {"response": ""})
+            await emit("done", {"response": "", "session_id": session_id})
+
+    # 图启动前先登记会话：前端首帧即可拿到 ID 并建侧边栏条目
+    await queue.put(("session", {"session_id": session_id}))
 
     task = asyncio.create_task(run_graph())
+    _RUNNING[session_id] = task
 
     async def event_source():
         try:
@@ -178,7 +276,10 @@ async def chat_stream(req: ChatRequest, request: Request):
                 if event == "done":
                     break
         finally:
-            # 客户端断开 / 生成器提前退出时取消后台图任务，避免孤立请求继续跑
+            # 收尾登记，并兜住「生成器提前退出」（客户端断开）这一路：
+            # 此时图任务还活着，取消它，避免孤立请求继续烧 token。
+            _RUNNING.pop(session_id, None)
+            _PAUSED.discard(session_id)
             if not task.done():
                 task.cancel()
                 try:
@@ -197,30 +298,196 @@ async def chat_stream(req: ChatRequest, request: Request):
     )
 
 
+@app.post("/chat/stream")
+async def chat_stream(req: ChatRequest, request: Request):
+    """SSE 流式对话接口：会话(session) → 思考(thinking) → 工具(tool_call/tool_result) → 答案(message) → done。
+
+    事件契约与其余细节见 _stream_workflow。
+    """
+    return await _stream_workflow(request, _resolve_session_id(req.session_id), req.message)
+
+
+class PauseRequest(BaseModel):
+    """暂停请求体。"""
+
+    session_id: str
+
+
+@app.post("/chat/pause")
+async def chat_pause(req: PauseRequest) -> dict:
+    """优雅暂停某个会话正在跑的工作流。
+
+    「优雅」体现在三处，缺一不可：
+      1. 只取消图任务，不碰别的：取消会沿着 await 一路传到 LLM 调用与工具调用，让它们
+         立刻停手（而不是跑完再丢结果）；
+      2. 不落半截数据：本轮唯一的写入点是最后一跳 store_context，取消落在它之前的任何
+         位置都不会碰数据库，所以「暂停」不会留下一轮只有半句话的记录；
+      3. 有明确收尾：被暂停的任务会推 paused + done 两个事件（见 _stream_workflow），
+         前端因此能正常关流，而不是挂到心跳超时。
+    代价（有意接受）：不能续跑。要接着来得重新发一次——真正的可续暂停需要 LangGraph
+    checkpointer 把图状态持久化，代价远大于收益。
+
+    幂等：没有在跑的任务时返回 idle，不报错（前端可能重复点，或任务刚好已自然结束）。
+
+    「停得太晚」这一路也如实上报：若取消恰好落在 store_context 已经开始之后（同步写库
+    可能被 LangGraph 丢进线程池执行，此时存在 await 点），该轮其实已经落库。此时图任务的
+    最终 state 已经拿不到了（没有 checkpointer），但 store_context 会把结果投进端点的
+    结果信箱，paused/done 两个事件因此都能带上这个 row_id：前端据此告诉用户「这一轮已经
+    存下了」并把「修改 / 重新生成」按钮挂到那一行，而不是谎报没保存、让刷新后又冒出一轮。
+    """
+    session_id = (req.session_id or "").strip()
+    if not session_id:
+        raise HTTPException(status_code=400, detail="缺少 session_id")
+
+    task = _RUNNING.get(session_id)
+    if task is None or task.done():
+        return {"status": "idle", "session_id": session_id}
+
+    # 先登记意图再取消：run_graph 的 CancelledError 分支要读这个标记来决定是否推收尾事件。
+    # 顺序反了会退化成「客户端断开」那条路，前端就收不到 paused 了。
+    _PAUSED.add(session_id)
+    task.cancel()
+    logger.info("用户暂停工作流 session=%s", session_id)
+    return {"status": "paused", "session_id": session_id}
+
+
+class ChatEditRequest(BaseModel):
+    """修改请求体：row_id 是锚定哪一轮（该轮及之后的同会话轮次都会被作废）。"""
+
+    session_id: str
+    row_id: int
+    message: str
+
+
+class ChatRegenerateRequest(BaseModel):
+    """重新生成请求体。message 可选：不传则由后端按 row_id 取回该轮原始用户输入。"""
+
+    session_id: str
+    row_id: int
+    message: str | None = None
+
+
+async def _rewind_and_stream(
+    request: Request, session_id: str, row_id: int, message: str
+):
+    """回退历史 → 用给定输入重跑一轮。修改与重新生成的公共部分。
+
+    **顺序不能反**：必须先回退再跑。若先跑，新轮次会先落库，随即被回退规则连带作废
+    （它的 (created_at, id) 正是 >= 锚点），白跑一轮还留下一堆废行。
+    """
+    session_id = _resolve_session_id(session_id)
+    try:
+        stats = rewind_session(session_id, row_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+    logger.info(
+        "回退历史 session=%s 锚点 id=%s：作废 %s 轮，将重新生成",
+        session_id,
+        row_id,
+        stats["rewound"],
+    )
+    # 回退后重新入图：prepare_context 走 fetch_context_rows，锚点及之后的行已不在
+    # 组装范围内，模型看到的历史正好停在修改点之前。
+    return await _stream_workflow(request, session_id, message)
+
+
+@app.post("/chat/edit")
+async def chat_edit(req: ChatEditRequest, request: Request):
+    """修改：把某一轮的用户输入改成新内容，并作废该轮及其之后的历史后重新生成。
+
+    对应前端的「修改」按钮——用户在气泡里就地编辑自己发过的那条消息。
+    """
+    message = (req.message or "").strip()
+    if not message:
+        raise HTTPException(status_code=400, detail="修改后的内容不能为空")
+    return await _rewind_and_stream(request, req.session_id, req.row_id, message)
+
+
+@app.post("/chat/regenerate")
+async def chat_regenerate(req: ChatRegenerateRequest, request: Request):
+    """重新生成：用户输入不变，作废该轮及其之后的历史后重跑一遍。
+
+    对应前端的「重新生成」按钮。用户输入优先取后端库里那一轮的原文（不信前端回传，
+    也省得前端为很早的历史去拼内容）；req.message 是非必填的回退来源。
+    """
+    session_id = _resolve_session_id(req.session_id)
+    message = (req.message or "").strip()
+    if not message:
+        message = (fetch_turn_user_message(session_id, req.row_id) or "").strip()
+    if not message:
+        raise HTTPException(status_code=404, detail="找不到该轮的原始用户输入")
+    return await _rewind_and_stream(request, session_id, req.row_id, message)
+
+
 @app.get("/history")
-def chat_history(limit: int = Query(30, ge=1, le=200)) -> list:
-    """最近对话记录，供前端刷新后恢复聊天历史（含思考/工具过程，结构化还原）。
+def chat_history(
+    limit: int = Query(30, ge=1, le=200),
+    session_id: str | None = Query(None),
+) -> list:
+    """某个会话的最近对话记录，供前端切/刷新会话后恢复聊天历史（含思考/工具过程）。
 
     limit 以「轮」计（1 轮 = 用户 + AI 一条记录）；过滤掉没有有效回复的行。
+    session_id 必传（前端每个会话都有 ID）；省略时只返回不归属任何会话的老数据
+    （session_id IS NULL），与 fetch_history_rows 的语义一致。
     返回每轮一个对象，process_trace 为 null（老数据）或事件数组：
         [
-            {"user_message": "...", "assistant_message": "...",
-             "process_trace": [...] | None, "created_at": "..."},
+            {"id": 12, "user_message": "...", "assistant_message": "...",
+             "process_trace": [...] | None,
+             "think_content": "..." | None, "tool_output": "..." | None,
+             "file_refs": [{"path", "name"}] | None,
+             "file_texts": [{"path", "name", "text"}],
+             "created_at": "..."},
             ...
         ]
+    id 是本轮在库里的主键，前端「修改 / 重新生成」按钮靠它定位要回退到哪一轮。
+    think_content / tool_output 是本轮深度思考与工具调用结果的正文（老行为 null，
+    前端仍可用 process_trace 现算）；file_refs 是文件地址，file_texts 是**按这些地址
+    解析出的正文**（重新读盘，读不到则回退 process_trace 里当时的全文），与
+    prepare_context 回带进模型的文本同源。
+
+    上下文压缩不改本接口的可见性：被压缩的轮次 is_active 仍为 1，照常出现在这里
+    （用户不会觉得历史缺了一段）；摘要行（is_summary=1）是在 fetch_history_rows 的
+    SQL 里就排除掉的——它是喂给模型的内部产物，不是用户与 AI 真实说过的话。
     """
-    return [
-        {
-            "user_message": row["user_message"],
-            "assistant_message": row["assistant_message"],
-            "process_trace": row["process_trace"],
-            "created_at": row["created_at"].isoformat()
-            if row["created_at"] is not None
-            else None,
-        }
-        for row in fetch_history_rows(limit)
-        if (row["assistant_message"] or "").strip()
-    ]
+    history = []
+    for row in fetch_history_rows(limit, session_id):
+        if not (row["assistant_message"] or "").strip():
+            continue
+        history.append(
+            {
+                # 本轮在 conversation_history 里的主键。前端「修改 / 重新生成」按钮
+                # 靠它定位要回退到哪一轮（见 /chat/edit、/chat/regenerate）。
+                "id": row["id"],
+                "user_message": row["user_message"],
+                "assistant_message": row["assistant_message"],
+                "process_trace": row["process_trace"],
+                "think_content": row["think_content"],
+                "tool_output": row["tool_output"],
+                "file_refs": row["file_refs"],
+                "file_texts": history_file_texts(row),
+                "created_at": row["created_at"].isoformat()
+                if row["created_at"] is not None
+                else None,
+            }
+        )
+    return history
+
+
+@app.get("/sessions")
+def sessions_list() -> list:
+    """会话列表（前端侧边栏用），按最近活跃倒序。
+
+    会话没有独立表，由 conversation_history 按 session_id 聚合得来。
+    返回：
+        [
+            {"session_id": "...", "title": "...",
+             "updated_at": "..." | None, "turn_count": 3},
+            ...
+        ]
+    不归属任何会话的老数据不出现在这里。
+    """
+    return list_sessions()
 
 
 # ── 前端静态页面路径（backend/../frontend/memory.html）──────────────
@@ -231,6 +498,16 @@ FRONTEND_MEMORY = Path(__file__).resolve().parent.parent / "frontend" / "memory.
 def memory_page():
     """在浏览器访问 /memory 时，返回长期记忆存储页面。"""
     return FileResponse(FRONTEND_MEMORY)
+
+
+# ── 前端静态页面路径（backend/../frontend/plan.html）───────────────
+FRONTEND_PLAN = Path(__file__).resolve().parent.parent / "frontend" / "plan.html"
+
+
+@app.get("/plan")
+def plan_page():
+    """在浏览器访问 /plan 时，返回计划管理页面（MVP：纯前端 + localStorage）。"""
+    return FileResponse(FRONTEND_PLAN)
 
 
 class MemoryStoreRequest(BaseModel):
@@ -292,6 +569,10 @@ def store_memory(req: MemoryStoreRequest) -> dict:
     chunker = get_chunker()
     # 使用分块器将原始内容切割成多个 Document 对象，同时携带 source 和 topic 元数据
     docs = chunker.chunk_documents(raw, source=source, topic=topic)
+    # 打上 user_memory 类别标记：与文件内容块（source_type="tool_result"）在同一个
+    # Chroma collection 内按元数据隔离，retrieve_memory 只检索到长期记忆、反之亦然。
+    for d in docs:
+        d.metadata["source_type"] = SOURCE_TYPE_USER_MEMORY
 
     # 获取 Chroma 向量存储实例（单例）
     store = get_chroma_store()

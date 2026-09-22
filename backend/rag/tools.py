@@ -16,7 +16,7 @@ import logging
 from langchain_core.tools import tool
 
 from backend.config import CHROMA_TOP_K
-from backend.rag.chroma_store import get_chroma_store
+from backend.rag.chroma_store import SOURCE_TYPE_USER_MEMORY, get_chroma_store
 
 logger = logging.getLogger(__name__)
 
@@ -40,8 +40,10 @@ def retrieve_memory(query: str) -> str:
     try:
         # 获取全局 Chroma 存储单例（懒加载，首次调用会初始化）
         store = get_chroma_store()
-        # 调用搜索方法，传入查询文本和默认返回条数 CHROMA_TOP_K
-        blocks = store.search(query, k=CHROMA_TOP_K)
+        # 调用搜索方法：只检索用户长期记忆（source_type="user_memory"），
+        # 与文件内容（tool_result）在同一个 collection 内按元数据隔离。
+        # 注意：改版前写入的旧块无 source_type 元数据，会被此过滤排除（单用户开发期可接受）。
+        blocks = store.search(query, k=CHROMA_TOP_K, where={"source_type": SOURCE_TYPE_USER_MEMORY})
         # store.search 返回: List[dict]，每个元素包含 page_content, source, topic, similarity 等字段
     except Exception as exc:  # 检索失败不阻断对话
         # 记录错误日志，附带上异常堆栈信息便于排查

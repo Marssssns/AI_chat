@@ -31,6 +31,12 @@ from backend.rag.embeddings import get_embedder
 logger = logging.getLogger(__name__)
 
 
+# 同一集合内按数据类别隔离用的 source_type 元数据标记。
+# 检索工具用 where 过滤到自己的类别，避免文件内容污染长期记忆、反之亦然。
+SOURCE_TYPE_USER_MEMORY = "user_memory"  # 长期记忆（/store-memory 写入、retrieve_memory 检索）
+SOURCE_TYPE_TOOL_RESULT = "tool_result"  # 文件读取结果（read_file 索引、search_file_content 检索）
+
+
 # 定义 ChromaStore 类，封装 Chroma 持久化集合操作
 class ChromaStore:
     """Chroma 持久化集合封装。"""
@@ -103,18 +109,21 @@ class ChromaStore:
         return ids
 
     # ── 查询 ─────────────────────────────────────────────
-    def search(self, query: str, k: int = CHROMA_TOP_K) -> List[dict]:
+    def search(self, query: str, k: int = CHROMA_TOP_K, where: Optional[dict] = None) -> List[dict]:
         """
         param: query - 查询文本
         param: k - 最大返回结果数量，默认使用配置的 CHROMA_TOP_K
+        param: where - 可选元数据过滤条件（Chroma where 语法，如
+              {"source_type": "user_memory"}），用于集合内按类别隔离
         做什么的: 在集合中执行语义检索，返回按相似度降序排列的块列表
         大致流程与解释:
             1. 计算实际查询数量 n = min(k, 集合中向量总数)
             2. 如果 n <= 0，说明集合为空，直接返回空列表
-            3. 调用集合的 query 方法，传入查询文本和 n_results
+            3. 调用集合的 query 方法，传入查询文本、n_results 与 where
             4. 从结果中提取 documents、metadatas、distances 三个列表
             5. 遍历每个结果，计算相似度 (1 - distance)，过滤掉低于阈值的项
-            6. 将每个结果打包成字典，包含内容、来源、主题、块索引和相似度
+            6. 将每个结果打包成字典，包含内容、来源、主题、块索引、相似度，
+               并顺带带出 file_path/file_name（文件块用；记忆块为空 → 调用方忽略）
         return: List[dict] - 检索到的文档块列表，每个元素为字典
         """
         # 确定实际查询数量，不能超过集合中的向量总数
@@ -123,8 +132,8 @@ class ChromaStore:
         if n <= 0:
             return []
 
-        # 调用 Chroma 集合的 query 方法进行语义检索，传入查询文本列表和需要返回的结果数量 n
-        result = self._collection.query(query_texts=[query], n_results=n)
+        # 调用 Chroma 集合的 query 方法进行语义检索，传入查询文本、结果数量与 where 过滤
+        result = self._collection.query(query_texts=[query], n_results=n, where=where)
         # self._collection.query 返回: 字典，包含 'ids','documents','metadatas','distances' 等键，每个键对应的值是一个二维列表（每个查询对应一个子列表）
 
         # 从结果字典中安全地取出 'documents' 字段，若该字段不存在或为 None，则使用 [[]] 作为默认值，然后取第一个子列表（因为只传入了一个 query，所以结果只有一组）
@@ -158,6 +167,8 @@ class ChromaStore:
                     "topic": meta.get("topic", "未分类"),
                     "chunk_index": meta.get("chunk_index", ""),
                     "similarity": round(similarity, 4),
+                    "file_path": meta.get("file_path"),
+                    "file_name": meta.get("file_name"),
                 }
             )
         # 返回过滤后的结果列表
@@ -205,6 +216,23 @@ class ChromaStore:
         with self._lock:
             # 调用集合的 delete 方法，按 ID 删除
             self._collection.delete(ids=ids)
+
+    def delete_by_where(self, where: dict) -> None:
+        """
+        param: where - Chroma 元数据过滤条件（如 {"file_path": "/abs/path.docx"}）
+        做什么的: 按元数据 where 条件物理删除一批向量（文件变更重索引/清理用）
+        大致流程与解释:
+            1. 空 where 直接返回，避免误删全库
+            2. 加锁后调用集合的 delete(where=where) 删除匹配的向量
+        return: 无
+        """
+        # 空过滤条件会删除所有向量，属危险操作，直接拒绝
+        if not where:
+            return
+        # 加锁执行删除操作
+        with self._lock:
+            # 调用集合的 delete 方法，按元数据条件删除
+            self._collection.delete(where=where)
 
     def count(self) -> int:
         """

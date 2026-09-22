@@ -49,8 +49,130 @@
       color: var(--text);
       background: linear-gradient(180deg, var(--bg-top), var(--bg-bottom));
       display: flex;
-      flex-direction: column;
+      flex-direction: row;          /* 左：会话侧边栏；右：聊天主列 */
       overflow: hidden;
+    }
+
+    /* ── 聊天主列（原单列布局整体搬进来，header/main/footer 仍是纵向排列） ── */
+    .chat-main {
+      flex: 1;
+      min-width: 0;                 /* 允许收缩，防止长内容把侧边栏挤出去 */
+      display: flex;
+      flex-direction: column;
+    }
+
+    /* ── 会话侧边栏（DeepSeek 式：新会话 + 会话列表 + 底部导航） ── */
+    #sidebar {
+      flex-shrink: 0;
+      width: 240px;
+      display: flex;
+      flex-direction: column;
+      background: rgba(255, 252, 244, .72);
+      backdrop-filter: blur(8px);
+      border-right: 1px solid var(--border);
+      transition: width .2s ease, opacity .2s ease;
+      overflow: hidden;
+    }
+    /* 折叠态：宽度收成 0，内部内容用 opacity 一起淡出，避免挤成一列 */
+    #sidebar.collapsed { width: 0; opacity: 0; border-right-color: transparent; }
+    /* 生成中：侧边栏只读，避免切会话导致本轮回答落进错误的会话 */
+    body.sending .session-list,
+    body.sending .sidebar-top { pointer-events: none; opacity: .55; }
+
+    .sidebar-top {
+      flex-shrink: 0;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 12px 12px 8px;
+    }
+    #btnNewChat {
+      flex: 1;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 10px 12px;
+      font: inherit;
+      font-size: 14px;
+      color: var(--text);
+      background: #fff;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      cursor: pointer;
+      white-space: nowrap;
+      box-shadow: var(--shadow);
+      transition: background .2s ease, border-color .2s ease;
+    }
+    #btnNewChat:hover { background: var(--accent-soft); border-color: var(--accent); }
+    #btnToggleSidebar {
+      flex-shrink: 0;
+      width: 32px; height: 36px;
+      font-size: 12px;
+      color: var(--text-muted);
+      background: transparent;
+      border: none;
+      border-radius: 10px;
+      cursor: pointer;
+      transition: background .2s ease, color .2s ease;
+    }
+    #btnToggleSidebar:hover { background: var(--accent-soft); color: var(--accent); }
+
+    /* 侧边栏折叠后，主列顶部露出的展开按钮 */
+    #btnExpandSidebar {
+      flex-shrink: 0;
+      width: 32px; height: 32px;
+      font-size: 12px;
+      color: var(--text-muted);
+      background: transparent;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      cursor: pointer;
+      display: none;
+      transition: background .2s ease, color .2s ease;
+    }
+    #btnExpandSidebar:hover { background: var(--accent-soft); color: var(--accent); }
+    body.sidebar-collapsed #btnExpandSidebar { display: block; }
+
+    /* 会话列表：纵向滚动，吃掉侧边栏剩余高度 */
+    .session-list {
+      flex: 1;
+      overflow-y: auto;
+      padding: 4px 8px 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .session-item {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 9px 10px;
+      border-radius: 10px;
+      font-size: 14px;
+      color: var(--text);
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background .15s ease;
+    }
+    .session-item:hover { background: rgba(201, 130, 46, .10); }
+    .session-item.active { background: var(--accent-soft); font-weight: 600; }
+    .session-item .s-title { flex: 1; overflow: hidden; text-overflow: ellipsis; }
+    .session-item .s-time { flex-shrink: 0; font-size: 11px; color: var(--text-muted); }
+    .session-item.active .s-time { color: var(--accent); }
+    .session-empty {
+      padding: 16px 12px;
+      font-size: 13px;
+      color: var(--text-muted);
+      text-align: center;
+    }
+
+    .sidebar-bottom {
+      flex-shrink: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      padding: 8px 12px 14px;
+      border-top: 1px solid var(--border);
     }
 
     /* ── 顶部栏 ── */
@@ -74,14 +196,15 @@
     }
     .title { font-size: 16px; font-weight: 600; }
     .subtitle { font-size: 12px; color: var(--text-muted); }
+    /* 侧边栏底部的「计划 / 记忆库」入口（原在 header 右侧，多会话后移到这里） */
     .memory-link {
-      margin-left: auto;
       font-size: 14px;
       color: var(--accent);
       text-decoration: none;
-      padding: 6px 12px;
+      padding: 8px 12px;
       border: 1px solid var(--border);
       border-radius: 12px;
+      white-space: nowrap;
       transition: background .2s ease, border-color .2s ease;
     }
     .memory-link:hover { background: var(--accent-soft); border-color: var(--accent); }
@@ -112,6 +235,84 @@
     .row.user .bubble { background: var(--card-user); border-bottom-right-radius: 4px; }
     .row.ai   .bubble { background: var(--card-ai);   border-bottom-left-radius: 4px; }
     .stream-bubble { max-width: 78%; }   /* 流式消息包含思考/工具，略放宽 */
+
+    /* ── AI 消息块：气泡 + 气泡外的「修改 / 重新生成」按钮 ── */
+    /* 按钮要与气泡右边缘对齐，所以把两者放进同一个收缩到内容宽的容器：
+       .ai-block 作为 flex item 是「收缩到适合」，短消息时它正好等于气泡宽，
+       长消息时被 max-width 卡在 78%（与原来的气泡上限一致）。 */
+    .ai-block { max-width: 78%; }
+    /* 宽度改由 .ai-block 约束；特异性要压过 .row.ai .bubble 的 72%，故带全前缀 */
+    .row.ai .ai-block > .bubble { max-width: none; }
+
+    .msg-actions {
+      display: flex;
+      justify-content: flex-end;   /* 右下角 */
+      gap: 6px;
+      margin-top: 4px;
+      opacity: .45;                /* 平时淡显，悬停整行时才全亮（DeepSeek 风格） */
+      transition: opacity .15s ease;
+    }
+    .row.ai:hover .msg-actions, .msg-actions:focus-within { opacity: 1; }
+    body.sending .msg-actions { opacity: .25; pointer-events: none; }   /* 生成中冻结 */
+    .msg-actions button {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 3px 9px;
+      font: inherit;
+      font-size: 12px;
+      line-height: 1.5;
+      color: var(--text-muted);
+      background: rgba(255, 252, 244, .8);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      cursor: pointer;
+      transition: background .15s ease, color .15s ease, border-color .15s ease;
+    }
+    .msg-actions button:hover:not(:disabled) {
+      background: var(--accent-soft); color: var(--accent); border-color: var(--accent);
+    }
+    .msg-actions button:disabled { opacity: .5; cursor: not-allowed; }
+
+    /* 就地编辑：把该轮用户气泡整体换成输入框 + 取消/重新发送 */
+    .edit-box { display: flex; flex-direction: column; gap: 8px; min-width: 260px; }
+    .edit-input {
+      width: 100%;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 8px 10px;
+      font: inherit;
+      font-size: 15px;
+      line-height: 1.5;
+      color: var(--text);
+      background: #fff;
+      resize: none;
+      outline: none;
+    }
+    .edit-input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+    .edit-actions { display: flex; justify-content: flex-end; gap: 8px; }
+    .edit-actions button {
+      padding: 4px 12px;
+      font: inherit;
+      font-size: 13px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: #fff;
+      color: var(--text);
+      cursor: pointer;
+      transition: background .15s ease, border-color .15s ease, color .15s ease;
+    }
+    .edit-actions .edit-cancel:hover { background: var(--accent-soft); }
+    .edit-actions .edit-save { background: var(--accent); border-color: var(--accent); color: #fff; }
+    .edit-actions .edit-save:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
+
+    /* 暂停落款的说明（暂停的一轮不落库，刷新后不该再出现） */
+    .paused-note {
+      margin-top: 6px;
+      font-size: 12px;
+      color: var(--text-muted);
+      font-style: italic;
+    }
 
     /* 打字中动画：三个跳动小点 */
     .typing { display: inline-flex; gap: 4px; padding: 5px 2px; }
@@ -295,26 +496,53 @@
     #send:hover:not(:disabled)  { background: var(--accent-hover); transform: translateY(-1px); }
     #send:active:not(:disabled) { transform: translateY(0); }
     #send:disabled { background: #D8C9AC; cursor: not-allowed; opacity: .6; }
+
+    /* 生成中：同一个按钮换成暂停语义（见 renderSendButton）。暂停永远可点，
+       所以 .pause 下不套用 :disabled 的灰化。 */
+    #send.pause { background: var(--accent-hover); }
+    .pause-icon { display: block; position: relative; width: 14px; height: 14px; }
+    .pause-icon::before, .pause-icon::after {
+      content: "";
+      position: absolute; top: 0; bottom: 0; width: 4px;
+      border-radius: 2px;
+      background: #fff;
+    }
+    .pause-icon::before { left: 1px; }
+    .pause-icon::after  { right: 1px; }
   </style>
 </head>
 <body>
-  <header>
-    <div class="avatar">🐾</div>
-    <div>
-      <div class="title"></div>
-      <div class="subtitle"></div>
+  <aside id="sidebar">
+    <div class="sidebar-top">
+      <button id="btnNewChat" title="开始一个新会话">＋ 新会话</button>
+      <button id="btnToggleSidebar" title="折叠侧边栏">◀</button>
     </div>
-    <a href="/memory" class="memory-link" title="保存长期记忆">记忆库</a>
-  </header>
-
-  <main id="messages"></main>
-
-  <footer>
-    <div class="input-box">
-      <textarea id="input" rows="1" placeholder="输入消息，Enter 发送，Shift+Enter 换行"></textarea>
-      <button id="send" disabled title="发送">➤</button>
+    <div class="session-list" id="sessionList"></div>
+    <div class="sidebar-bottom">
+      <a href="/plan" class="memory-link" title="年/月/周/日计划管理">计划</a>
+      <a href="/memory" class="memory-link" title="保存长期记忆">记忆库</a>
     </div>
-  </footer>
+  </aside>
+
+  <div class="chat-main">
+    <header>
+      <button id="btnExpandSidebar" title="展开侧边栏">▶</button>
+      <div class="avatar">🐾</div>
+      <div>
+        <div class="title"></div>
+        <div class="subtitle"></div>
+      </div>
+    </header>
+
+    <main id="messages"></main>
+
+    <footer>
+      <div class="input-box">
+        <textarea id="input" rows="1" placeholder="输入消息，Enter 发送，Shift+Enter 换行"></textarea>
+        <button id="send" disabled title="发送">➤</button>
+      </div>
+    </footer>
+  </div>
 
   <script>
     // ── 可配置项：后端 API 地址 ──
@@ -323,15 +551,65 @@
     const messagesEl = document.getElementById("messages");
     const inputEl = document.getElementById("input");
     const sendBtn = document.getElementById("send");
+    const sessionListEl = document.getElementById("sessionList");
+
+    // ── 多会话 ──────────────────────────────────────────────────────
+    // 会话元数据（当前会话 + 侧边栏列表）与每会话的消息快照分两个 key 存：
+    //   ai_chat_sessions_v1   {current:"<sid>", list:[{id,title,updatedAt}]}
+    //   ai_chat_log_v1:<sid>  该会话的消息数组（结构同下面的 chatLog）
+    // 会话列表以服务端 GET /sessions 为准，本地这份只用于即时渲染与离线兜底。
+    const SESSIONS_KEY = "ai_chat_sessions_v1";
+    const LOG_KEY_PREFIX = "ai_chat_log_v1:";
+    const COLLAPSE_KEY = "ai_chat_sidebar_collapsed";
+    const TITLE_MAX_CHARS = 20;   // 侧边栏新会话标题取首条用户输入的前 N 字
+
+    let currentSessionId = null;  // 当前会话 ID；null 表示尚未开始的空白新会话
+    let sessions = [];            // 侧边栏列表，元素 {id, title, updatedAt}
 
     // ── 聊天历史：localStorage 本地快照(v2，带 trace) + 旧 v1 兼容 + MySQL(/history) 兜底 ──
+    // 注：v2/v1 两个 key 是多会话上线前的单会话遗留格式，仅用于一次性迁移（见 migrateLegacyLog）。
     const STORAGE_KEY = "ai_chat_history_v2";
     const LEGACY_STORAGE_KEY = "ai_chat_history_v1";
+    const MIGRATED_KEY = "ai_chat_migrated_v1";
     // 条目：{role:"user", text} | {role:"ai", text(最终答案), trace?(该轮过程数组)}
     // trace 每项：{kind:"reasoning", text} | {kind:"think_text", text}（工具轮前置正文，非最终答案）
-    //           | {kind:"tool_call", name, arguments} | {kind:"tool_result", name, output}
-    //           （与后端 process_trace 同 schema）
+    //           | {kind:"tool_call", name, arguments}
+    //           | {kind:"tool_result", name, output, full_text?}
+    //           （与后端 process_trace 同 schema；read_file 的 output=≤500 字摘要，
+    //             full_text=完整正文，卡片展示用）
     let chatLog = [];
+
+    // 工具卡正文（read_file 的 full_text）在 DOM 与 localStorage 中的显示上限。
+    // 实时 SSE 与刷新还原共用同一套 norm/display 规则（live == restore 一致）；
+    // 超出即截断 + 提示，控制单轮卡片的体积与内存占用。
+    const MAX_TOOL_FULL_TEXT = 20000;
+
+    // 把工具结果正文归一化：超长截断到 MAX_TOOL_FULL_TEXT 并附提示（幂等，可安全重复调用）。
+    function normToolText(raw) {
+      const s = raw == null ? "" : String(raw);
+      if (s.length <= MAX_TOOL_FULL_TEXT) return s;
+      return s.slice(0, MAX_TOOL_FULL_TEXT) + "\n\n……（工具正文过长，仅展示前 " + MAX_TOOL_FULL_TEXT + " 字）";
+    }
+
+    // 决定某条工具结果显示哪段文本：有 full_text（read_file 全文）用归一化全文，否则用 output。
+    // 老数据无 full_text → 回退 output，保证不回归。
+    function displayToolPayload(d) {
+      const ft = d && d.full_text;
+      if (ft != null) return normToolText(ft);
+      const out = d && d.output;
+      return out != null ? String(out) : "";
+    }
+
+    // 归一化整条 trace 里的 full_text（幂等）：凡是带 full_text 的 tool_result 都截断到上限。
+    // 返回新数组，不就地改动调用方的原对象。
+    function capTrace(trace) {
+      return (trace || []).map((e) => {
+        if (e && e.kind === "tool_result" && e.full_text != null) {
+          return Object.assign({}, e, { full_text: normToolText(e.full_text) });
+        }
+        return e;
+      });
+    }
 
     // ── Markdown 渲染：marked → DOMPurify → (可选) hljs 高亮 ──
     if (window.marked) marked.use({ breaks: true });   // 单换行也分段，更贴近聊天排版
@@ -348,16 +626,52 @@
       }
     }
 
-    // 用户消息：纯文本
-    function renderUserBubble(text) {
+    // 用户消息：纯文本。rowId 为该轮在 conversation_history 的行 id（可空：欢迎语/未落库）
+    function renderUserBubble(text, rowId) {
       const row = document.createElement("div");
       row.className = "row user";
+      if (rowId != null) row.dataset.rowId = String(rowId);
       const bubble = document.createElement("div");
       bubble.className = "bubble";
       bubble.textContent = text;
       row.appendChild(bubble);
       messagesEl.appendChild(row);
       scrollToBottom();
+      return row;
+    }
+
+    // ── 回退（修改 / 重新生成）的三个共用件 ────────────────────────────
+    // 1) DOM 行 ↔ 本地历史条目：绑定挂在 DOM 节点上（不进 localStorage，故不影响落盘结构）。
+    //    回退时要按「该轮及其之后」精确切掉本地记录，靠 chatLog.indexOf 找起点。
+    function bindLogEntry(rowEl, entry) {
+      if (rowEl && entry) rowEl._logEntry = entry;
+      return rowEl;
+    }
+
+    // 2) 某条 AI 行前面紧跟的那条用户行（渲染顺序固定为 user → ai）
+    function prevUserRow(aiRowEl) {
+      const prev = aiRowEl && aiRowEl.previousElementSibling;
+      return prev && prev.classList.contains("row") && prev.classList.contains("user")
+        ? prev
+        : null;
+    }
+
+    // 从某一轮的用户消息起，连同其后的所有消息一起从界面与本地历史里切掉。
+    // 后端回退的判据是 (created_at, id) >= 锚点（见 database.rewind_session），
+    // 前端必须切成同一个语义：只切该轮而留下更晚的消息，就会看到与库里不一致的「幽灵消息」。
+    function truncateFromTurn(userRowEl) {
+      const entry = userRowEl && userRowEl._logEntry;
+      if (entry) {
+        const idx = chatLog.indexOf(entry);
+        if (idx >= 0) chatLog.length = idx;   // 截断后缀，早于锚点的下标不受影响
+      }
+      let el = userRowEl;
+      while (el) {
+        const next = el.nextElementSibling;
+        el.remove();
+        el = next;
+      }
+      saveHistory();
     }
 
     // 把一段 trace（localStorage v2 / 后端 process_trace 统一 schema）按序重建为 DOM：
@@ -418,7 +732,9 @@
         } else if (kind === "tool_result") {
           openBody = null;
           const res = pendingResults.shift();
-          if (res) res.textContent = e.output != null ? e.output : "";
+          // 卡片显示：read_file 优先全文(full_text，已归一/兜底)，老数据回退 output。
+          // 与实时 onEvent 的 tool_result 分支用同一 displayToolPayload → 还原与实时一致。
+          if (res) res.textContent = displayToolPayload(e);
         }
       }
     }
@@ -428,12 +744,15 @@
     function renderStoredAiEntry(entry) {
       const row = document.createElement("div");
       row.className = "row ai";
+      const block = document.createElement("div");
+      block.className = "ai-block";
       const bubble = document.createElement("div");
       bubble.className = "bubble stream-bubble";
       const flow = document.createElement("div");
       flow.className = "stream-flow";
       bubble.appendChild(flow);
-      row.appendChild(bubble);
+      block.appendChild(bubble);
+      row.appendChild(block);
 
       const trace = Array.isArray(entry && entry.trace) ? entry.trace : null;
       if (trace && trace.length) appendTraceToFlow(flow, trace);
@@ -446,84 +765,456 @@
         renderMarkdownInto(md, text, true);      // 恢复为静态内容，可直接高亮
       }
       messagesEl.appendChild(row);
+
+      // 有 rowId 才挂按钮：没有（欢迎语 / 暂停 / 断流：本轮没落库）挂了只会换来 404
+      const rowId = entry && entry.rowId;
+      if (rowId != null) addMsgActions(row, rowId);
       scrollToBottom();
+      return row;
     }
 
     // 新增用户消息：渲染 + 记入本地历史并落盘
     function addUserMessage(text) {
-      renderUserBubble(text);
-      chatLog.push({ role: "user", text: text });
+      const entry = { role: "user", text: text };
+      chatLog.push(entry);
+      bindLogEntry(renderUserBubble(text), entry);
       saveHistory();
     }
 
-    function saveHistory() {
+    // ── 修改 / 重新生成：气泡右下角（气泡外）的两个按钮 ──────────────────
+    // 两者都是「先回退、再重跑」：后端按 row_id 把该轮及其之后的同会话轮次 is_active 置 0
+    // （见 database.rewind_session），前端把界面与本地记录切到同一位置，然后重新入图。
+    // 锚点用 rowId 而不是 DOM 位置：刷新/换设备后按钮依然精准，且不会因为切会话而错位。
+    function addMsgActions(rowEl, rowId) {
+      const block = rowEl.querySelector(".ai-block");
+      if (!block || block.querySelector(".msg-actions")) return;   // 幂等
+      const bar = document.createElement("div");
+      bar.className = "msg-actions";
+
+      const editBtn = document.createElement("button");
+      editBtn.type = "button";
+      editBtn.textContent = "✎ 修改";
+      editBtn.title = "改这一轮你发的内容，之后的历史一并重来";
+      editBtn.addEventListener("click", () => beginEditTurn(rowEl));
+
+      const regenBtn = document.createElement("button");
+      regenBtn.type = "button";
+      regenBtn.textContent = "↻ 重新生成";
+      regenBtn.title = "作废这一轮及其之后的历史，重新回答一次";
+      regenBtn.addEventListener("click", () => regenerateTurn(rowEl));
+
+      bar.appendChild(editBtn);
+      bar.appendChild(regenBtn);
+      block.appendChild(bar);
+      rowEl.dataset.rowId = String(rowId);
+    }
+
+    // 修改：把该轮的用户气泡就地换成编辑框（确认后才真正回退重跑）
+    function beginEditTurn(aiRowEl) {
+      if (streaming) return;                       // 生成中不编辑（按钮此时也被 CSS 冻结）
+      const userRow = prevUserRow(aiRowEl);
+      if (!userRow || userRow.querySelector(".edit-box")) return;
+      const rowId = Number(aiRowEl.dataset.rowId);
+      const bubble = userRow.querySelector(".bubble");
+      if (!rowId || !bubble) return;
+
+      const original = bubble.textContent;
+
+      const box = document.createElement("div");
+      box.className = "edit-box";
+      const ta = document.createElement("textarea");
+      ta.className = "edit-input";
+      ta.rows = 1;
+      ta.value = original;
+      const actions = document.createElement("div");
+      actions.className = "edit-actions";
+      const cancelBtn = document.createElement("button");
+      cancelBtn.type = "button";
+      cancelBtn.className = "edit-cancel";
+      cancelBtn.textContent = "取消";
+      const saveBtn = document.createElement("button");
+      saveBtn.type = "button";
+      saveBtn.className = "edit-save";
+      saveBtn.textContent = "重新发送";
+      actions.appendChild(cancelBtn);
+      actions.appendChild(saveBtn);
+      box.appendChild(ta);
+      box.appendChild(actions);
+
+      bubble.textContent = "";                     // 清掉原文本，气泡变编辑容器
+      bubble.appendChild(box);
+
+      const fit = () => {
+        ta.style.height = "auto";
+        ta.style.height = Math.min(ta.scrollHeight, 180) + "px";
+      };
+      fit();
+      ta.focus();
+      ta.setSelectionRange(ta.value.length, ta.value.length);   // 光标落到末尾，改起来顺手
+
+      function close() {
+        bubble.textContent = original;             // 原样还原，未提交则什么都没变
+        followBottomIfNeeded();
+      }
+      function confirm() {
+        const text = ta.value.trim();
+        if (!text) { ta.focus(); return; }
+        if (text === original) { close(); return; }   // 没改就当取消，省一次回退重跑
+        resendTurn(userRow, "/chat/edit", {
+          session_id: currentSessionId,
+          row_id: rowId,
+          message: text,
+        }, text);
+      }
+
+      ta.addEventListener("input", fit);
+      ta.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); confirm(); }
+        else if (e.key === "Escape") { e.preventDefault(); close(); }
+      });
+      cancelBtn.addEventListener("click", close);
+      saveBtn.addEventListener("click", confirm);
+      followBottomIfNeeded();
+    }
+
+    // 重新生成：用户输入不变，回退该轮及其之后的历史后重跑
+    function regenerateTurn(aiRowEl) {
+      if (streaming) return;
+      const rowId = Number(aiRowEl.dataset.rowId);
+      const userRow = prevUserRow(aiRowEl);
+      const bubble = userRow && userRow.querySelector(".bubble");
+      if (!rowId || !bubble) return;
+      const text = bubble.textContent.trim();
+      // message 是可选的：后端优先用库里那一轮的原文（前端这份只用来重画用户气泡）
+      resendTurn(userRow, "/chat/regenerate", {
+        session_id: currentSessionId,
+        row_id: rowId,
+        message: text,
+      }, text);
+    }
+
+    // 回退重跑的公共落点：切掉本地该轮及其之后 → 重画用户气泡 → 打新的一轮流
+    // 事件流与 /chat/stream 完全一致，区别只在端点（后端先在库里回退再入图）。
+    function resendTurn(userRowEl, url, body, text) {
+      if (streaming) return;
+      truncateFromTurn(userRowEl);
+      addUserMessage(text);
+      setSending(true);
+      showTyping();
       try {
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(chatLog));
+        startAiStream(text, { url: url, body: body });
+      } catch (err) {
+        hideTyping();
+        showError("请求失败，请确认后端已启动：" + err.message);
+        setSending(false);
+        inputEl.focus();
+      }
+    }
+
+    // 当前会话的消息落盘（每会话一个 key）
+    function saveHistory() {
+      if (!currentSessionId) return;   // 空白新会话：首条消息发出前无内容可存
+      try {
+        localStorage.setItem(LOG_KEY_PREFIX + currentSessionId, JSON.stringify(chatLog));
       } catch (e) {
         // 隐私模式 / 超限等异常静默忽略
       }
     }
 
-    // 启动恢复历史：优先 localStorage v2（含 trace）→ 旧 v1 兼容 → 后端 /history（结构化行）。
-    // 带 trace 的 AI 条目会重放出思考面板与工具卡（与实时观感一致）。
-    function restoreLogEntry(m) {
-      if (!m || !m.role || typeof m.text !== "string") return;
-      if (m.role === "user") renderUserBubble(m.text);
-      else if (m.role === "ai") renderStoredAiEntry({ text: m.text, trace: m.trace });
+    // 读取某会话的本地快照；无 / 损坏返回 null
+    function readLocalLog(sid) {
+      try {
+        const raw = JSON.parse(localStorage.getItem(LOG_KEY_PREFIX + sid) || "null");
+        return Array.isArray(raw) ? raw : null;
+      } catch (e) { return null; }   // 忽略损坏数据
     }
 
-    async function restoreHistory() {
-      let saved = null;
-      try {
-        saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || "null");
-      } catch (e) { /* 忽略损坏数据 */ }
+    // 还原一条本地历史条目：带 trace 的 AI 条目会重放出思考面板与工具卡（与实时观感一致）。
+    // m 就是 chatLog 里的那个对象本身，直接与 DOM 行互绑（见 bindLogEntry）。
+    function restoreLogEntry(m) {
+      if (!m || !m.role || typeof m.text !== "string") return;
+      if (m.role === "user") bindLogEntry(renderUserBubble(m.text, m.rowId), m);
+      else if (m.role === "ai") bindLogEntry(renderStoredAiEntry(m), m);
+    }
 
-      if (Array.isArray(saved) && saved.length > 0) {
+    // 本地快照归一化（幂等）：归一化存量 trace 的 full_text，旧快照若存了超长全文，
+    // 载入时即截断，保证内存与后续落盘都受 MAX_TOOL_FULL_TEXT 约束。
+    function normalizeLocalLog(saved) {
+      if (!Array.isArray(saved) || !saved.length) return null;
+      return saved.map((m) => {
+        if (m && m.role === "ai" && Array.isArray(m.trace)) m.trace = capTrace(m.trace);
+        return m;
+      });
+    }
+
+    // 「修改 / 重新生成」的锚点缺失吗。只有 AI 回复需要锚点（按钮挂在它上面）。
+    function lacksRowId(m) {
+      return !!(m && m.role === "ai" && m.rowId == null);
+    }
+
+    // 加载一个会话的消息：优先本地快照（含 trace）→ 后端 /history（结构化行）兜底。
+    // 重新进入同一会话时本地快照通常已最新；换设备/清缓存后走服务端重建。
+    async function loadSession(sid) {
+      chatLog = [];
+      messagesEl.innerHTML = "";
+
+      const saved = normalizeLocalLog(readLocalLog(sid));
+      // 快照里 AI 条目全都没有 rowId，说明它是「修改 / 重新生成」上线前落盘的：整段历史
+      // 都没有锚点，按钮一个都不会出现。这种快照改走服务端（/history 每行都带主键），
+      // 服务端拿不到时再退回它——离线时历史照常可见，只是没有按钮。
+      if (saved && !saved.some(lacksRowId)) {
         chatLog = saved;
-        saved.forEach(restoreLogEntry);
-      } else {
-        // 旧 v1 快照（无 trace）作为纯文本兜底
-        let legacy = null;
-        try {
-          legacy = JSON.parse(localStorage.getItem(LEGACY_STORAGE_KEY) || "null");
-        } catch (e) { /* 忽略损坏数据 */ }
-        if (Array.isArray(legacy) && legacy.length > 0) {
-          chatLog = [];
-          legacy.forEach((m) => {
-            if (!m || !m.role || typeof m.text !== "string") return;
-            if (m.role === "user") { renderUserBubble(m.text); chatLog.push({ role: "user", text: m.text }); }
-            else if (m.role === "ai") { renderStoredAiEntry({ text: m.text }); chatLog.push({ role: "ai", text: m.text }); }
-          });
-          saveHistory();
-        } else {
-          // 服务端 /history：每行 = 用户 + AI（附 process_trace），结构化还原
-          try {
-            const resp = await fetch(API_BASE_URL + "/history?limit=50");
-            if (resp.ok) {
-              const rows = await resp.json();
-              if (Array.isArray(rows)) {
-                chatLog = [];
-                for (const r of rows) {
-                  if (!r) continue;
-                  const u = (r.user_message || "").trim();
-                  const a = (r.assistant_message || "").trim();
-                  if (u) { renderUserBubble(u); chatLog.push({ role: "user", text: u }); }
-                  if (a) {
-                    renderStoredAiEntry({ text: a, trace: r.process_trace });
-                    chatLog.push({ role: "ai", text: a, trace: r.process_trace || undefined });
-                  }
-                }
-                if (chatLog.length) saveHistory();
-              }
-            }
-          } catch (e) { /* 后端未启动：留给欢迎语兜底 */ }
-        }
+        chatLog.forEach(restoreLogEntry);
+        return;
       }
 
+      // 服务端 /history：每行 = 用户 + AI（附 process_trace），结构化还原
+      try {
+        const resp = await fetch(
+          API_BASE_URL + "/history?limit=50&session_id=" + encodeURIComponent(sid)
+        );
+        if (resp.ok) {
+          const rows = await resp.json();
+          if (Array.isArray(rows)) {
+            chatLog = [];
+            for (const r of rows) {
+              if (!r) continue;
+              const u = (r.user_message || "").trim();
+              const a = (r.assistant_message || "").trim();
+              // 行主键：这一轮的锚点，带下去后「修改 / 重新生成」按钮在重建的会话里也能用
+              const rowId = typeof r.id === "number" ? r.id : null;
+              if (u) {
+                const entry = { role: "user", text: u, rowId: rowId };
+                chatLog.push(entry);
+                bindLogEntry(renderUserBubble(u, rowId), entry);
+              }
+              if (a) {
+                // 后端 process_trace 的 full_text 可能超长：写进本地快照前统一截断，
+                // 展示/落盘同一份截断副本（capTrace 幂等，DB 原样不受影响）。
+                const trace = capTrace(r.process_trace);
+                const entry = { role: "ai", text: a, rowId: rowId };
+                if (trace.length) entry.trace = trace;
+                chatLog.push(entry);
+                bindLogEntry(renderStoredAiEntry(entry), entry);
+              }
+            }
+            if (chatLog.length) saveHistory();
+          }
+        }
+      } catch (e) { /* 后端未启动：下面退回本地快照 */ }
+
+      if (messagesEl.querySelector(".row")) return;      // 服务端已重建完
+      if (saved) {                                       // 服务端不可用：旧快照总比空白强
+        chatLog = saved;
+        chatLog.forEach(restoreLogEntry);
+      }
+    }
+
+    // ── 会话管理 ────────────────────────────────────────────────────
+
+    function loadSessionsMeta() {
+      try {
+        const meta = JSON.parse(localStorage.getItem(SESSIONS_KEY) || "null");
+        if (meta && Array.isArray(meta.list)) {
+          sessions = meta.list.filter((s) => s && s.id);
+          currentSessionId = meta.current || null;
+          return;
+        }
+      } catch (e) { /* 忽略损坏数据 */ }
+      sessions = [];
+      currentSessionId = null;
+    }
+
+    function saveSessionsMeta() {
+      try {
+        localStorage.setItem(
+          SESSIONS_KEY,
+          JSON.stringify({ current: currentSessionId, list: sessions })
+        );
+      } catch (e) { /* 静默忽略 */ }
+    }
+
+    function titleOf(text) {
+      const t = (text || "").trim().replace(/\s+/g, " ");
+      return t ? t.slice(0, TITLE_MAX_CHARS) : "新对话";
+    }
+
+    // 把某会话提到列表最前（不存在则插入）
+    function touchSession(sid, title) {
+      const idx = sessions.findIndex((s) => s.id === sid);
+      const entry = idx >= 0 ? sessions[idx] : { id: sid, title: "新对话", updatedAt: 0 };
+      if (title) entry.title = title;
+      entry.updatedAt = Date.now();
+      if (idx >= 0) sessions.splice(idx, 1);
+      sessions.unshift(entry);
+    }
+
+    // 相对时间：刚刚 / N分钟前 / N小时前 / N天前
+    function relTime(ts) {
+      if (!ts) return "";
+      const diff = Date.now() - ts;
+      if (diff < 60000) return "刚刚";
+      if (diff < 3600000) return Math.floor(diff / 60000) + "分钟前";
+      if (diff < 86400000) return Math.floor(diff / 3600000) + "小时前";
+      return Math.floor(diff / 86400000) + "天前";
+    }
+
+    function renderSessionList() {
+      sessionListEl.innerHTML = "";
+      if (!sessions.length) {
+        const empty = document.createElement("div");
+        empty.className = "session-empty";
+        empty.textContent = "还没有会话";
+        sessionListEl.appendChild(empty);
+        return;
+      }
+      for (const s of sessions) {
+        const item = document.createElement("div");
+        item.className = "session-item" + (s.id === currentSessionId ? " active" : "");
+        item.title = s.title;
+        const t = document.createElement("span");
+        t.className = "s-title";
+        t.textContent = s.title;
+        const tm = document.createElement("span");
+        tm.className = "s-time";
+        tm.textContent = relTime(s.updatedAt);
+        item.appendChild(t);
+        item.appendChild(tm);
+        item.addEventListener("click", () => switchSession(s.id));
+        sessionListEl.appendChild(item);
+      }
+    }
+
+    // 开始一个空白新会话：不立刻进侧边栏（懒创建），发首条消息时才建条目，
+    // 避免连点「新会话」堆积一串空条目。
+    function newChat() {
+      if (activeAbort) return;   // 生成中不切换（见 setSending 注释）
+      saveHistory();             // 离开前把上一个会话落盘（此时 currentSessionId 仍是旧的）
+      currentSessionId = null;
+      chatLog = [];
+      messagesEl.innerHTML = "";
+      saveSessionsMeta();
+      renderSessionList();
+      inputEl.value = "";
+      autoResize();
+      updateSendState();
+      renderStoredAiEntry({ text: "你好呀，有什么想聊的吗？" });
+      inputEl.focus();
+    }
+
+    async function switchSession(sid) {
+      if (activeAbort) return;   // 生成中不切换
+      if (sid === currentSessionId) return;
+      saveHistory();             // 离开前把当前会话落盘
+      currentSessionId = sid;
+      saveSessionsMeta();
+      renderSessionList();
+      await loadSession(sid);
       if (!messagesEl.querySelector(".row")) {
         renderStoredAiEntry({ text: "你好呀，有什么想聊的吗？" });
       }
       scrollToBottom();
+    }
+
+    // 首次发送时把当前会话登记进侧边栏（新会话的懒创建落点）
+    function ensureSessionForSend(firstText) {
+      if (!currentSessionId) {
+        currentSessionId =
+          (window.crypto && crypto.randomUUID)
+            ? crypto.randomUUID()
+            : "s" + Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
+      }
+      touchSession(currentSessionId, titleOf(firstText));
+      saveSessionsMeta();
+      renderSessionList();
+    }
+
+    // 把旧单会话快照（v2/v1）迁移成一条会话，老记录不丢。只做一次。
+    function migrateLegacyLog() {
+      try { if (localStorage.getItem(MIGRATED_KEY)) return; } catch (e) { return; }
+
+      let legacyLog = null;
+      try {
+        const v2 = JSON.parse(localStorage.getItem(STORAGE_KEY) || "null");
+        if (Array.isArray(v2) && v2.length) legacyLog = v2;
+      } catch (e) { /* 忽略损坏数据 */ }
+
+      if (!legacyLog) {
+        // v1（纯文本，无 trace）也一并迁移
+        try {
+          const v1 = JSON.parse(localStorage.getItem(LEGACY_STORAGE_KEY) || "null");
+          if (Array.isArray(v1) && v1.length) {
+            legacyLog = v1.filter((m) => m && m.role && typeof m.text === "string");
+          }
+        } catch (e) { /* 忽略损坏数据 */ }
+      }
+
+      if (legacyLog && legacyLog.length) {
+        const sid =
+          (window.crypto && crypto.randomUUID)
+            ? crypto.randomUUID()
+            : "s" + Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
+        const firstUser = legacyLog.find((m) => m && m.role === "user" && m.text);
+        try {
+          localStorage.setItem(LOG_KEY_PREFIX + sid, JSON.stringify(legacyLog));
+        } catch (e) { /* 静默忽略 */ }
+        // 迁移过来的会话排在列表末尾（时间未知，标 0 让 relTime 不显示）
+        sessions.push({ id: sid, title: titleOf(firstUser && firstUser.text), updatedAt: 0 });
+        currentSessionId = sid;
+        saveSessionsMeta();
+      }
+
+      try { localStorage.setItem(MIGRATED_KEY, "1"); } catch (e) { /* 静默忽略 */ }
+    }
+
+    // 启动：迁移老记录 → 拉服务端会话列表（补齐本地没有的，并刷新标题/时间）
+    // → 渲染侧边栏 → 载入当前会话。
+    async function initSessions() {
+      loadSessionsMeta();
+      migrateLegacyLog();
+
+      try {
+        const resp = await fetch(API_BASE_URL + "/sessions");
+        if (resp.ok) {
+          const list = await resp.json();
+          if (Array.isArray(list)) {
+            for (const s of list) {
+              if (!s || !s.session_id) continue;
+              const local = sessions.find((x) => x.id === s.session_id);
+              const updatedAt = s.updated_at ? Date.parse(s.updated_at) : 0;
+              if (local) {
+                local.title = s.title || local.title;        // 服务端标题更权威
+                local.updatedAt = updatedAt || local.updatedAt;
+              } else {
+                sessions.push({
+                  id: s.session_id,
+                  title: s.title || "新对话",
+                  updatedAt,
+                });
+              }
+            }
+            // 按最近活跃倒序（本地新建但服务端还没有的排最前，updatedAt 最大）
+            sessions.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+          }
+        }
+      } catch (e) { /* 后端未启动：只用本地会话列表 */ }
+
+      // 当前会话已不在列表里（如服务端数据被清）→ 退回最新一个
+      if (currentSessionId && !sessions.some((s) => s.id === currentSessionId)) {
+        currentSessionId = null;
+      }
+      saveSessionsMeta();
+      renderSessionList();
+
+      if (currentSessionId) {
+        await loadSession(currentSessionId);
+        if (!messagesEl.querySelector(".row")) {
+          renderStoredAiEntry({ text: "你好呀，有什么想聊的吗？" });
+        }
+        scrollToBottom();
+      } else {
+        newChat();
+      }
     }
 
     // 打字中动画
@@ -575,11 +1266,36 @@
       if (followBottom) scrollToBottom();
     }
 
+    // 是否有一轮流在跑。发送按钮要在这个状态里换语义（发送 → 暂停），
+    // 所以它不能只由 inputEl.disabled 推导（生成期间输入框恰好是禁用的）。
+    let streaming = false;
+
     function setSending(sending) {
+      streaming = sending;
       inputEl.disabled = sending;
-      updateSendState();
+      renderSendButton();
+      // 回答生成期间冻结侧边栏：切换会话会让本轮回答落进错误的会话日志，
+      // 因此这里直接禁用交互（与 DeepSeek 生成中侧边栏不可点的行为一致）。
+      document.body.classList.toggle("sending", sending);
     }
+
+    // 同一个按钮的两种语义：空/暂停。生成中永远可点（暂停是幂等的，点两下也无妨）。
+    function renderSendButton() {
+      if (streaming) {
+        sendBtn.classList.add("pause");
+        sendBtn.innerHTML = '<span class="pause-icon"></span>';
+        sendBtn.disabled = false;
+        sendBtn.title = "暂停生成";
+      } else {
+        sendBtn.classList.remove("pause");
+        sendBtn.textContent = "➤";
+        sendBtn.title = "发送";
+        updateSendState();
+      }
+    }
+
     function updateSendState() {
+      if (streaming) return;     // 生成期间由暂停态接管，见 renderSendButton
       const hasText = inputEl.value.trim().length > 0;
       sendBtn.disabled = !hasText || inputEl.disabled;
     }
@@ -647,7 +1363,30 @@
     // ── 一轮流式 AI 回答 ──
     let activeAbort = null;
 
-    function startAiStream(text) {
+    // ── 暂停：让后端优雅地停下正在跑的工作流 ──────────────────────────────
+    // 「优雅」全在后端（见 /chat/pause）：只取消图任务、本轮不落库，被点名的会话会推
+    // 一个 paused 收尾再推 done，所以前端**不需要**在这里 abort —— 断开 SSE 反而会让
+    // 后端走「客户端跑了」那条路（收尾事件没人收，且日志语义不同）。
+    // 只有请求本身失败时才退回本地 abort 兜底：SSE 一断，后端收尾里照样会取消图任务。
+    // 返回 idle 表示任务刚好已自然结束，done 正在路上，这里什么都不做。
+    async function pauseStream() {
+      const sid = currentSessionId;
+      if (!streaming || !sid) return;
+      try {
+        const resp = await fetch(API_BASE_URL + "/chat/pause", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ session_id: sid }),
+        });
+        if (!resp.ok) throw new Error("HTTP " + resp.status);
+      } catch (e) {
+        if (activeAbort) activeAbort.abort();
+      }
+    }
+
+    // req 可选：{url, body}。不传就是普通对话（/chat/stream）；
+    // 「修改 / 重新生成」传各自的端点，事件流完全相同（见 resendTurn）。
+    function startAiStream(text, req) {
       const turn = {
         aiText: "",
         bubble: null, flow: null,
@@ -661,6 +1400,7 @@
         curReasoning: "",      // 当前思考面板正在累积的推理文本（转场时归档进 trace）
         mdRaf: 0,
         finalized: false,
+        paused: false,         // 用户点了暂停：本轮不落库，收尾时不计入本地历史
       };
 
       function ensureBubble() {
@@ -668,12 +1408,15 @@
         hideTyping();
         const row = document.createElement("div");
         row.className = "row ai";
+        const block = document.createElement("div");
+        block.className = "ai-block";            // 气泡 + 气泡外的操作按钮，见 CSS
         const bubble = document.createElement("div");
         bubble.className = "bubble stream-bubble";
         const flow = document.createElement("div");
         flow.className = "stream-flow";          // 思考/工具/答案按到达时序依次追加
         bubble.appendChild(flow);
-        row.appendChild(bubble);
+        block.appendChild(bubble);
+        row.appendChild(block);
         messagesEl.appendChild(row);
         turn.bubble = bubble;
         turn.flow = flow;
@@ -745,7 +1488,7 @@
       }
 
       // 唯一收尾：提交一次历史、结束输入锁定
-      function finalizeTurn() {
+      function finalizeTurn(data) {
         if (turn.finalized) return;
         turn.finalized = true;
         if (turn.mdRaf) { cancelAnimationFrame(turn.mdRaf); turn.mdRaf = 0; }
@@ -757,10 +1500,41 @@
         } else if (!turn.bubble) {
           ensureBubble();          // 完全空回复也留个气泡位，避免“无任何反馈”
         }
-        const aiEntry = { role: "ai", text: turn.aiText || "（空回复）" };
-        if (turn.trace.length) aiEntry.trace = turn.trace.slice();
-        chatLog.push(aiEntry);
-        saveHistory();
+        // row_id：本轮落库的自增 id，也是「修改 / 重新生成」的锚点
+        const rowId = data && typeof data.row_id === "number" ? data.row_id : null;
+        // 暂停且没有 row_id = 这一轮等于没发生：不进本地历史、不挂按钮，刷新后它就该
+        // 消失，与库里保持一致。反之（取消落得太晚、其实已经落库）照正常一轮处理，
+        // 只把说明改成「已保存」——否则用户会以为丢了内容，刷新后又见它"凭空出现"。
+        const dropped = turn.paused && rowId == null;
+        if (turn.pauseNote) {
+          turn.pauseNote.textContent = dropped
+            ? "已暂停，本轮不保存"
+            : "已暂停（停得太晚，这一轮已经存下了）";
+        }
+        if (dropped) {
+          // 用户那条也得从本地历史里撤掉：用户消息是发出去就立刻入 chatLog 的（不等回答），
+          // 而这一轮后端什么都没存，留着它就变成一个永远等不到回答的孤儿，刷新后还在。
+          // 界面上两条气泡与说明都保留，让用户看见刚才发生了什么，只是不再落盘。
+          const last = chatLog[chatLog.length - 1];
+          if (last && last.role === "user") chatLog.pop();
+          saveHistory();
+        } else {
+          const aiEntry = { role: "ai", text: turn.aiText || "（空回复）" };
+          if (turn.trace.length) aiEntry.trace = capTrace(turn.trace);
+          if (rowId != null) aiEntry.rowId = rowId;
+          chatLog.push(aiEntry);
+          // 紧随其后的就是本轮的 user 条目（一轮只推这两条）：一并打上同一个锚点，
+          // 回退时 user/ai 两条都要切干净，且「修改」要能反查到这一轮
+          const userEntry = chatLog.length >= 2 ? chatLog[chatLog.length - 2] : null;
+          if (rowId != null && userEntry && userEntry.role === "user") userEntry.rowId = rowId;
+          const rowEl = turn.bubble && turn.bubble.closest(".row");
+          if (rowEl) {
+            bindLogEntry(rowEl, aiEntry);
+            if (userEntry && userEntry.role === "user") bindLogEntry(prevUserRow(rowEl), userEntry);
+            if (rowId != null) addMsgActions(rowEl, rowId);
+          }
+          saveHistory();
+        }
         setSending(false);
         activeAbort = null;
         followBottomIfNeeded();
@@ -819,13 +1593,18 @@
             break;
           }
           case "tool_result": {
+            // 后端对成功 read_file 的 tool_result 带 output=摘要 + full_text=全文。
+            // DOM 卡片展示全文（超上限截断）；入 trace 的 full_text 同样先截断，
+            // 使写进 localStorage 的本地快照体积有界、还原时所见与实时一致。
+            const full = (d && d.full_text != null) ? normToolText(d.full_text) : undefined;
             turn.trace.push({
               kind: "tool_result",
               name: (d && d.name) || "",
               output: (d && d.output != null) ? d.output : "",
+              ...(full !== undefined ? { full_text: full } : {}),
             });
             const el = turn.pendingCards.shift();
-            if (el) el.textContent = (d && d.output != null) ? d.output : "";
+            if (el) el.textContent = displayToolPayload(d);
             followBottomIfNeeded();
             break;
           }
@@ -842,27 +1621,72 @@
             showError("回答中断：" + ((d && d.message) || "未知错误"));
             break;
           }
+          case "session": {
+            adoptServerSession(d && d.session_id);
+            break;
+          }
+          case "paused": {
+            // 后端已经停手；这里只落一句说明，收尾交给紧随其后的 done（见 finalizeTurn）。
+            // 文案先按「没保存」写，done 到达后再按实际结果改写：取消落得太晚时这一轮
+            // 其实已经落库，此时谎报没保存会让用户刷新后看到一条"凭空出现"的消息。
+            turn.paused = true;
+            if (turn.aiText) renderAnswer(false);
+            ensureBubble();
+            const note = document.createElement("div");
+            note.className = "paused-note";
+            note.textContent = "已暂停";
+            turn.flow.appendChild(note);
+            turn.pauseNote = note;
+            followBottomIfNeeded();
+            break;
+          }
         }
       };
 
-      const ctrl = streamRead(API_BASE_URL + "/chat/stream", { message: text }, {
-        event: onEvent,
-        done: () => finalizeTurn(),
-        close: () => { if (!turn.finalized) finalizeTurn(); },   // 断流/中止：保留已收内容
-        fail: (msg) => {
-          if (turn.finalized) return;
-          showError("请求失败：" + msg);
-          finalizeTurn();
-        },
-      });
+      const ctrl = streamRead(
+        API_BASE_URL + ((req && req.url) || "/chat/stream"),
+        (req && req.body) || { message: text, session_id: currentSessionId },
+        {
+          event: onEvent,
+          done: (data) => {
+            adoptServerSession(data && data.session_id);
+            finalizeTurn(data);
+          },
+          close: () => { if (!turn.finalized) finalizeTurn(); },   // 断流/中止：保留已收内容
+          fail: (msg) => {
+            if (turn.finalized) return;
+            showError("请求失败：" + msg);
+            finalizeTurn();
+          },
+        }
+      );
       activeAbort = ctrl;
       return ctrl;
+    }
+
+    // 采纳后端回传的会话 ID。正常流程前后端一致（前端已生成并随请求带上），
+    // 只有前端没带（currentSessionId 为 null）时后端才会随机生成一个，此时需要切过来，
+    // 否则本轮回答会落进一个没有 ID 的会话、侧边栏也无从登记。
+    function adoptServerSession(sid) {
+      if (!sid || sid === currentSessionId) return;
+      if (currentSessionId) {
+        // 理论上不会发生（前端总是带 ID）。真发生就按后端为准，把旧 ID 的本地快照迁移过去。
+        try {
+          const old = localStorage.getItem(LOG_KEY_PREFIX + currentSessionId);
+          if (old) localStorage.setItem(LOG_KEY_PREFIX + sid, old);
+        } catch (e) { /* 静默忽略 */ }
+      }
+      currentSessionId = sid;
+      touchSession(sid);
+      saveSessionsMeta();
+      renderSessionList();
     }
 
     async function sendMessage() {
       const text = inputEl.value.trim();
       if (!text || inputEl.disabled) return;
 
+      ensureSessionForSend(text);    // 新会话在首条消息时登记进侧边栏
       addUserMessage(text);          // 用户消息立即上屏 + 记入本地
       inputEl.value = "";
       autoResize();
@@ -895,9 +1719,26 @@
       updateSendState();
       autoResize();
     });
-    sendBtn.addEventListener("click", sendMessage);
+    // 同一个按钮两种语义：生成中 = 暂停，否则 = 发送
+    sendBtn.addEventListener("click", () => {
+      if (streaming) pauseStream();
+      else sendMessage();
+    });
 
-    restoreHistory();
+    // ── 侧边栏交互：新会话 / 折叠 ──
+    document.getElementById("btnNewChat").addEventListener("click", newChat);
+
+    const sidebarEl = document.getElementById("sidebar");
+    function setSidebarCollapsed(collapsed) {
+      sidebarEl.classList.toggle("collapsed", collapsed);
+      document.body.classList.toggle("sidebar-collapsed", collapsed);
+      try { localStorage.setItem(COLLAPSE_KEY, collapsed ? "1" : "0"); } catch (e) { /* 静默忽略 */ }
+    }
+    document.getElementById("btnToggleSidebar").addEventListener("click", () => setSidebarCollapsed(true));
+    document.getElementById("btnExpandSidebar").addEventListener("click", () => setSidebarCollapsed(false));
+    try { setSidebarCollapsed(localStorage.getItem(COLLAPSE_KEY) === "1"); } catch (e) { /* 静默忽略 */ }
+
+    initSessions();
   </script>
 </body>
 </html>

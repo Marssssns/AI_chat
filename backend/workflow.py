@@ -7,9 +7,13 @@
     prepare_context ─► think_node ──┬─(有 tool_calls 且 tool_rounds<MAX)──► tools_node
        (装对话黑板)    (原生思考:推理→面板,        │                          │
                         工具调用→路由, content→答案)│                          │
-                                                  └─(其余: content 即最终答案)──► store_context ─► END
+                                                  └─(其余: content 即最终答案)──► store_context
                                                        (tools_node 结束后无条件回 think_node 继续；
                                                         到达 MAX 后 think 不带工具、强制出答案)
+                                                          │
+                                                          ▼
+                                                   check_compression ─► END
+                                                    (越阈值→后台压缩,本轮不等)
 
 思考面板的推理与最终答案从同一次流式里分开取：reasoning_content → thinking 事件
 （并记 trace），content → message 事件（并累积 ai_response）。工具轮的推理在
@@ -21,8 +25,11 @@
 没有 emitter（旧 /chat 的 ainvoke 路径）时退化为内部消费、不推送，行为与从前一致。
 
 黑板 ChatState（本轮图内，结束即随 store_context 落库）：
-    dialogue   跨轮对话正文：[persona] + 历史(user + 该轮工具结果 + 最终答案) + 当前 user，
-               由 prepare_context 一次组装、本轮不再变；每轮 think 都基于它 + tool_ctx。
+    dialogue   跨轮对话正文：[persona] + 活跃摘要 + 历史(user + 该轮回带块 + 最终答案)
+               + 当前 user，由 prepare_context 一次组装、本轮不再变；每轮 think 都基于
+               它 + tool_ctx。回带块 = 深度思考 + 工具调用与结果 + 按地址取回的文件正文
+               （见 _history_block，各自限长；上限见 config.HISTORY_*_CAP）。
+               历史不再有轮数上限：早期轮次会被压成摘要（见下），未压缩的轮次全量带上。
     tool_ctx   仅当轮工具往返：AIMessage(tool_calls…) + ToolMessage…（工具结果以对象形态
                喂回下一轮 think，模型可精确引用）。
     trace      有序过程记录 [{kind:reasoning|think_text|tool_call|tool_result, …}] → 入库
@@ -32,7 +39,17 @@
 
 「轮内思考回喂」：think 决定调用工具时，把该次推理放回其 AIMessage 的
 reasoning_content（经 llm_patch 写回请求体），使工具结果后的下一次 think 能延续
-同一条思考链；跨轮历史（dialogue）按约定不回带思考，只带干净对话。
+同一条思考链。跨轮同样回带思考/工具/文件正文，但走的是 DB 三列（think_content /
+tool_output / file_refs）拼成的文本块，不是 reasoning_content 字段——回带块是
+「上一轮发生过什么」的存档，不是让模型接着那条思维链往下想。
+
+「上下文压缩」：历史无轮数上限，全靠压缩兜住规模。每轮结束由 check_compression
+按字符数估算本轮上下文，达到窗口的 COMPRESSION_THRESHOLD 就把「活跃摘要 + 除最近
+RECENT_ROUNDS_KEEP 轮以外的全部轮次」交给 LLM 归纳成新摘要（见 compress_history）。
+压缩**不做任何物理删除**：被压掉的原始行仍在库里、is_active 仍为 1，前端照常可见，
+只是 is_compressed=1 而退出上下文组装；每会话至多一条活跃摘要（旧摘要在写入新摘要的
+同一事务里被标记）。压缩在后台跑，触发它的那一轮不等；但 assemble 侧持同一把会话锁，
+所以下一轮会挂起等压缩完成，确保读到的是压缩后的新鲜上下文。
 
 框架约定（见「标准」文件）：
     LLM 调用统一走 langchain 标准（ChatOpenAI + bind_tools + astream/ainvoke）；
@@ -40,13 +57,14 @@ reasoning_content（经 llm_patch 写回请求体），使工具结果后的下�
     状态中的消息一律使用 langchain 消息对象。
 """
 
+import asyncio
 import json
 import logging
 import sys
 from pathlib import Path
 from typing import TypedDict
 
-from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.runnables.config import RunnableConfig
 from langchain_mcp_adapters.client import MultiServerMCPClient
 from langchain_openai import ChatOpenAI
@@ -56,17 +74,48 @@ from langgraph.prebuilt import ToolNode
 from backend.config import (
     API_KEY,
     BASE_URL,
+    COMPRESSION_LOCK_TIMEOUT,
+    COMPRESSION_MODEL_THINKING,
+    COMPRESSION_TARGET_RATIO,
+    COMPRESSION_THRESHOLD,
+    CONTEXT_MAX_CHARS,
+    HISTORY_FILE_TEXT_CAP,
+    HISTORY_REASONING_CAP,
+    HISTORY_TOOL_CAP,
+    HISTORY_TOOL_RESULT_CAP,
     MCP_FILE_READER_ENABLED,
     MCP_FILE_READER_MODULE,
+    MCP_MARKDOWN_WRITER_ENABLED,
+    MARKDOWN_WRITER_BIN,
     MAX_TOOL_ROUNDS,
     MODEL_NAME,
     MODEL_REASONING_EFFORT,
     MODEL_THINKING,
     PERSONA_PROMPT,
+    RAG_ENABLED,
+    RECENT_ROUNDS_KEEP,
     REQUEST_TIMEOUT,
+    WRITE_TRACE_CONTENT_CAP,
 )
-from backend.database import fetch_history_rows, store_conversation
+from backend.database import (
+    fetch_context_rows,
+    store_compaction,
+    store_conversation,
+)
 from backend.llm_patch import apply_patches
+from backend.rag.file_tools import (
+    _canonical_path,  # 与 file_tools 索引/回读共用同一套路径规范化，避免两边算出不同键
+    WRITE_FILE_TOOL_NAME,
+    handle_read_file_result,
+    is_file_read_error,
+    read_file,            # 旧 RAG 版读文件工具：代码保留、当前不绑定（见 build_workflow）
+    read_file_full,
+    read_file_preview,
+    search_file_content,  # 旧 RAG 文件片段检索：代码保留、当前不绑定（见 build_workflow）
+    set_mcp_read_file_tool,
+    set_mcp_write_file_tool,
+    write_file,
+)
 from backend.rag.tools import retrieve_memory
 
 logger = logging.getLogger(__name__)
@@ -74,11 +123,14 @@ logger = logging.getLogger(__name__)
 # 让 langchain-openai 能读到/写回 DeepSeek 的 reasoning_content（进程内幂等）。
 apply_patches()
 
-# 每次组装上下文时取用的历史轮数（1 轮 = user + assistant 一条 DB 行）
-HISTORY_LIMIT = 20
-
-# 该回复轮工具结果的正文上限（供跨轮以文本回带；太长会显著占 token）
-_HISTORY_TOOL_TEXT_CAP = 800
+# 跨轮回带时允许「按地址重新读盘」的纯文本后缀。非此列的（docx/pdf/xlsx 等）直接走
+# process_trace 里的 full_text 兜底——按 utf-8 硬读二进制只会得到乱码，比读不到更糟。
+_TEXT_FILE_SUFFIXES = frozenset({
+    ".txt", ".md", ".markdown", ".rst", ".log", ".csv", ".tsv",
+    ".py", ".js", ".mjs", ".ts", ".tsx", ".jsx", ".java", ".go", ".rs",
+    ".c", ".h", ".cpp", ".css", ".html", ".htm", ".xml", ".json",
+    ".yml", ".yaml", ".toml", ".ini", ".cfg", ".sql", ".sh", ".bat", ".ps1",
+})
 
 # LLM：模型在首次调用时才建立 OpenAI 客户端，模块加载不发起网络请求。
 # 思考模式默认开启（deepseek-v4 不传参也返回 reasoning_content），故默认不传思考参数；
@@ -96,15 +148,45 @@ llm = ChatOpenAI(
     **_llm_extra,
 )
 
+# 压缩专用客户端：把早期对话机械归纳成摘要，带上推理只会白烧 token 与时间，
+# 故默认显式关思考（COMPRESSION_MODEL_THINKING=disabled）。与主 llm 分开是因为
+# 主 llm 走的是「原生思考开启」的默认路径，二者不能共用一份 extra_body。
+_llm_compress_extra: dict = {}
+if COMPRESSION_MODEL_THINKING == "disabled":
+    _llm_compress_extra["extra_body"] = {"thinking": {"type": "disabled"}}
+_llm_compress = ChatOpenAI(
+    model=MODEL_NAME,
+    api_key=API_KEY,
+    base_url=BASE_URL,
+    timeout=REQUEST_TIMEOUT,
+    **_llm_compress_extra,
+)
+
+# 压缩提示词：要求输出结构化摘要，且明确「只保留结论」——原始工具输出已在
+# _trace_tool_calls 里压成结论，这里再收一道，避免摘要本身又长回去。
+COMPRESS_SYSTEM_PROMPT = (
+    "你是对话历史压缩器。把给定的早期对话压缩成一份结构化摘要，供后续对话直接复用。\n"
+    "要求：\n"
+    "1. 按主题分段，保留：用户的目标与偏好、已达成的结论与决定、未解决的问题、"
+    "关键事实与专有名词（人名/文件名/数值）。\n"
+    "2. 工具调用只保留结论，不复述调用过程与原始返回内容。\n"
+    "3. 丢弃寒暄、重复表述与推理过程。\n"
+    "4. 直接输出摘要正文，不要任何前言、解释或代码块包裹。"
+)
+
 # 绑定工具集 / 工具节点：由 build_workflow() 在异步启动阶段填充。
 _llm_with_tools = None
 _tool_node: ToolNode | None = None
 
 # 追加到 persona SystemMessage 的输出约定（只在组本次调用局部消息时拼上，不写回黑板/入库）。
 ANSWER_NOTE = (
-    "\n\n【输出约定】先充分深度思考；需要补充信息时调用工具（长期记忆检索 / 文件读取）。"
+    "\n\n【输出约定】先充分深度思考；需要补充信息时调用工具（长期记忆检索 / 文件读取 / 文件写入）。"
+    "文件写入只在用户明确要求保存、导出或整理成文件时使用——不要为了给自己留记录而擅自写文件；"
+    "write_file 的 file_path 给文件名或相对子路径即可（会落在专用输出目录内）。"
     "最终 content 只输出以朝武芳乃口吻、面向用户的 Markdown 回答，紧扣用户最近的问题；"
     "如需引用检索或读取到的内容自然融入即可，但不要复述你的推理过程，也不要罗列工具名。"
+    "正文里不要出现任何小节标题或过程记录（例如「本轮深度思考」「工具调用与结果」"
+    "之类），也不要把推理过程翻译成中文写进正文——思考只发生在推理里，正文只写回答。"
 )
 
 
@@ -116,6 +198,19 @@ def _get_emitter(config: RunnableConfig | None):
     """从运行配置里取出端点注入的 emit 回调；缺省用 noop（不推送、不打断）。"""
     cfg = (config or {}).get("configurable") or {}
     return cfg.get("emit") or _noop
+
+
+def _get_result_sink(config: RunnableConfig | None) -> dict | None:
+    """从运行配置里取出端点的结果信箱（一个可变 dict），缺省 None。
+
+    用途只有一个：取消（用户暂停）时图任务拿不到最终 state，端点却能从这个信箱里读到
+    store_context 已经写下的结果，从而如实回答「这一轮到底存下了没有」——取消恰好落在
+    写库之后时，说「没保存」就是在骗用户（见 main.chat_pause 的已知边界）。
+    信箱是每请求新建的普通 dict，不进 state：state 要可序列化，且节点间不需要共享它。
+    """
+    cfg = (config or {}).get("configurable") or {}
+    sink = cfg.get("result")
+    return sink if isinstance(sink, dict) else None
 
 
 def _text_of(content) -> str:
@@ -147,24 +242,143 @@ def _with_answer_note(messages: list) -> list:
     return [SystemMessage(content=note)] + list(messages)
 
 
+# ── 正文清洗：剥掉被带偏的过程小节标题 ──────────────────────────────
+# 历史轮次一旦被模型照着「回带块」的格式模仿，正文就会以这些标题开头再写一遍过程，
+# 随后入库、又被当范例带回去，形成正反馈（实测已出现：assistant_message 3787 字，
+# 开头就是「本轮深度思考」，其中那段推理还是正文里现编的，与真正的 think_content 无关）。
+# 根治靠 prepare_context 不再回带任何标签（见 _native_turn）；这里是在入口处再兜一道，
+# 顺带把存量污染行清掉——纯读时处理，不动数据库。
+_LEAK_HEADERS = ("【本轮深度思考】", "【工具调用与结果】", "【读取到的文件内容】")
+_LEAK_HEADER_MAX_LEN = max(len(h) for h in _LEAK_HEADERS)
+
+
+def _strip_leaked_sections(text: str) -> str:
+    """剥掉正文开头模仿回带块而写出的过程小节标题行（纯函数，前缀单调）。
+
+    只吃「开头的连续标题行 + 它们之间的空行」，碰到第一行真实正文立刻停。
+    为什么不一路剥到下一处标题：'小节正文到哪结束、真正的回答从哪开始'在纯文本上
+    不可判定，宁漏剥也不误吃用户真正要看的回答。
+
+    为什么剥空就返回空串（由调用方决定是否退回原文）：流式侧按本函数的增量推送，
+    只有输出恒为输入的「延长前缀」，增量才等于最终文本。若这里自作主张在剥空时
+    返回原文，一次「先只收到标题行、再收到正文」的流就会出现「先吐标题、又收回去」
+    的非单调跳变。要退回原文的调用方用 _strip_or_keep。
+    """
+    if not text:
+        return text
+    lines = text.split("\n")
+    index = 0
+    saw_header = False
+    for line in lines:
+        stripped = line.strip()
+        if stripped in _LEAK_HEADERS:
+            saw_header = True
+            index += 1
+        elif not stripped and saw_header:
+            index += 1  # 标题之间/之后的空行跟着标题一起吃掉，免得留一串前导空行
+        else:
+            break
+    if not saw_header:
+        return text
+    return "\n".join(lines[index:])
+
+
+def _strip_or_keep(text: str) -> str:
+    """剥离分节标题；若剥完为空则退回原文。
+
+    为什么不能剥成空串：main.chat_history 会跳过 assistant_message 为空的行，
+    落库成空串等于让这一轮在刷新后凭空消失。剥空只可能是整条消息都是标题行，
+    那种情况下留着原文（哪怕不好看）也比丢一轮强。
+    """
+    stripped = _strip_leaked_sections(text)
+    return stripped if stripped.strip() else text
+
+
+def _strip_leaked_lines(text: str) -> str:
+    """把正文里**单独成行**的禁用标题整行删掉（历史回带专用，不用于流式）。
+
+    与 _strip_leaked_sections 的分工：后者只吃开头的连续标题行——那是为了前缀单调，
+    好让流式按增量推送；这里是全量文本已知的场合（历史行已在库里定型），可以更彻底。
+    被带偏的行常把「工具调用与结果」写在正文中间，只剥开头会把它原样当范例带回去。
+    只删标题那一行，不碰它周围任何内容：「小节到哪结束」不可判定，但「哪一行是标记」
+    是确定的。
+    """
+    if not text:
+        return text
+    return "\n".join(ln for ln in text.split("\n") if ln.strip() not in _LEAK_HEADERS)
+
+
+def _clean_history_text(text: str) -> str:
+    """历史回带用的清洗：删掉所有单独成行的禁用标题，剥空则退回原文。"""
+    cleaned = _strip_leaked_sections(_strip_leaked_lines(text)).strip()
+    return cleaned if cleaned else text
+
+
+def _settled_len(text: str) -> int:
+    """流式用：返回 text 里「剥离结论已冻结」的前缀长度。
+
+    剥离只作用于开头连续的标题行，而一行必须**整行逐字**等于某个标题才算数，所以只有
+    两种时刻能判定首行已定型：
+      - 首行已经收到换行；
+      - 首行已长过最长标题（不可能再变成标题）。
+    否则（首行还在增长且还不够长）整段押后，等下一块——最多多等 _LEAK_HEADER_MAX_LEN
+    个字符。没有这一步，流式会在「【本轮深度」还没成形时就先把它推出去」。
+    """
+    if "\n" in text:
+        return len(text)
+    if len(text.strip()) > _LEAK_HEADER_MAX_LEN:
+        return len(text)
+    return 0
+
+
 # ── 黑板（ChatState）── ─────────────────────────────────────────────
 class ChatState(TypedDict):
     """LangGraph 状态。
 
-    dialogue/tool_ctx/trace 语义见模块 docstring。思考正文不进入 dialogue（避免
-    一锅炖）；只有该轮工具往返进 tool_ctx；推理/工具的有序记录进 trace 待落库。
+    dialogue/tool_ctx/trace 语义见模块 docstring。本轮思考正文不进 dialogue（只在
+    tool_ctx 里以 reasoning_content 延续）；只有该轮工具往返进 tool_ctx；推理/工具的
+    有序记录进 trace，落库时投影成 process_trace 与 think_content/tool_output/file_refs。
     """
 
     user_message: str      # 用户本次输入
+    session_id: str        # 本轮所属会话，决定历史检索范围与落库归属
     dialogue: list         # 跨轮对话正文：[persona]+历史+当前 user（prepare 一次组装）
     tool_ctx: list         # 仅当轮工具往返（BaseMessage），初值 []
     trace: list            # 有序过程记录（JSON 可序列化），最终入 process_trace
     ai_response: str       # 本轮最终答案（think 的最后一次调用 content）
     tool_rounds: int       # 已执行的工具调用轮数（限制循环上限）
+    stored_id: int | None  # 本轮落库后的自增 id（store_context 写入，供 done 事件回传前端）
 
 
-def _history_tool_text(process_trace) -> str:
-    """把一轮的 process_trace 里工具调用/结果抽成紧凑文本（跨轮回带用，不含思考）。"""
+def _truncate(text: str, cap: int) -> str:
+    """按上限截断并加省略标记（cap<=0 表示不限长）。"""
+    if cap > 0 and len(text) > cap:
+        return text[:cap] + "…（已截断）"
+    return text
+
+
+def _trace_think_text(process_trace) -> str:
+    """拼接本轮所有 reasoning 正文——即 think 节点的深度思考全文（不截断）。
+
+    一轮里可能有多次 think（工具往返各一次推理），全部按序拼上。
+    """
+    if not process_trace:
+        return ""
+    parts = [
+        _str(e.get("text"))
+        for e in process_trace
+        if isinstance(e, dict) and e.get("kind") == "reasoning"
+    ]
+    return "\n\n".join(p for p in parts if p)
+
+
+def _trace_tool_text(process_trace, cap: int = 0) -> str:
+    """把一轮的 process_trace 里工具调用/结果抽成紧凑文本（不含思考）。
+
+    cap>0 时**逐条**截断工具返回正文：保留全部调用的骨架，只压短单条结果。相比对
+    整段做一次截断，这样后面的工具轮不会被前面一条长结果整个挤掉。
+    DB 的 tool_output 列取全量（cap=0），跨轮回带时传 HISTORY_TOOL_CAP。
+    """
     if not process_trace:
         return ""
     lines = []
@@ -180,39 +394,544 @@ def _history_tool_text(process_trace) -> str:
                 arg_text = str(args)
             lines.append(f"[调用了工具「{entry.get('name', '')}」：{arg_text}]")
         elif kind == "tool_result":
-            out = _str(entry.get("output"))
-            if len(out) > _HISTORY_TOOL_TEXT_CAP:
-                out = out[:_HISTORY_TOOL_TEXT_CAP] + "…（已截断）"
+            out = _truncate(_str(entry.get("output")), cap)
             lines.append(f"[工具「{entry.get('name', '')}」返回：{out}]")
     return "\n".join(lines)
 
 
-def prepare_context(state: ChatState) -> dict:
+# 定义函数 _trace_tool_calls，用于把一轮的 process_trace 里的工具调用与结果配对
+def _trace_tool_calls(process_trace) -> list:
+    """
+    param: process_trace - 有序过程记录列表，每个元素是字典，包含 kind、name、arguments、output 等字段
+    做什么的: 把一轮的 process_trace 里的工具调用（tool_call）与随后的工具结果（tool_result）配对，
+              返回结构化列表，供压缩提示词使用
+    大致流程与解释:
+        1. 若 process_trace 为空，直接返回空列表
+        2. 初始化结果列表 out
+        3. 遍历 process_trace 中的每个条目
+        4. 跳过非字典条目
+        5. 若条目类型为 tool_call，将其加入 out，包含 name、args 和空的 result_summary
+        6. 若条目类型为 tool_result 且 out 非空，则把结果摘要填充到 out 最后一条（如果还没填过）
+        7. 配对逻辑：同一个 tool_call 之后、下一个 tool_call 之前的 tool_result 归它
+    为什么要这么做:
+        - 压缩历史时只需保留工具调用的结论，不需要原始输出过程
+        - 从 process_trace 现算配对，避免在数据库中冗余存储 tool_calls 列
+        - result_summary 按 HISTORY_TOOL_CAP 截断，防止摘要本身过长
+    return: list，每个元素为 {"name": str, "args": dict, "result_summary": str}
+    """
+    # 如果传入的 process_trace 为空（None 或空列表），直接返回空列表
+    if not process_trace:
+        return []
+    # 初始化用于存放配对结果的列表
+    out: list = []
+    # 遍历 process_trace 中的每一个条目
+    for entry in process_trace:
+        # 如果条目不是字典，跳过（防御非法数据）
+        if not isinstance(entry, dict):
+            continue
+        # 取出条目的类型字段
+        kind = entry.get("kind")
+        # entry.get 返回: 任意类型，若键不存在则返回 None
+        # 如果是工具调用条目
+        if kind == "tool_call":
+            # 将工具调用信息追加到 out，result_summary 先留空
+            out.append(
+                {
+                    # 工具名称，转为字符串
+                    "name": _str(entry.get("name")),
+                    # _str 返回: str，统一转成字符串
+                    # 工具参数，若为 None 则用空字典
+                    "args": entry.get("arguments") or {},
+                    # entry.get 返回: 任意类型，若键不存在则返回 None
+                    # 结果摘要，初始为空字符串
+                    "result_summary": "",
+                }
+            )
+            # out.append 返回: None
+        # 如果是工具结果条目，且 out 中已有工具调用
+        elif kind == "tool_result" and out:
+            # 只有「还没有结果」的那条才接收，避免一个结果被后面多个 call 重复消费
+            if not out[-1]["result_summary"]:
+                # 从结果条目中取出 output，截断后填入最后一个工具调用的 result_summary
+                out[-1]["result_summary"] = _truncate(
+                    _str(entry.get("output")), HISTORY_TOOL_CAP
+                )
+                # _str 返回: str
+                # _truncate 返回: str，按上限截断并加省略标记
+    # 返回配对后的结构化列表
+    return out
+
+def _context_chars(state: ChatState) -> int:
+    """估算本轮实际发给模型的内容规模（字符数）。
+
+    dialogue + tool_ctx 就是 think_node 每次调用时可见的全集。必须把 reasoning_content
+    与 tool_calls 的参数一并算上：它们和 content 一样进请求体（历史轮的原生推理更是
+    一等 payload），漏算会让压缩在窗口实际溢出之后才触发。
+    字符数 ≈ token×3 已足够判定是否越阈值——精确 tokenizer 不值得为此引入依赖。
+    """
+    total = 0
+    messages = list(state.get("dialogue") or []) + list(state.get("tool_ctx") or [])
+    for msg in messages:
+        total += len(_text_of(getattr(msg, "content", "")))
+        kwargs = getattr(msg, "additional_kwargs", None) or {}
+        total += len(_str(kwargs.get("reasoning_content")))
+        for call in getattr(msg, "tool_calls", None) or []:
+            try:
+                total += len(json.dumps(call.get("args") or {}, ensure_ascii=False))
+            except (TypeError, ValueError):
+                total += len(_str(call.get("args")))
+    return total
+
+
+def _canonical(raw_path) -> str:
+    """规范化文件地址为绝对路径；空串或非法路径（含 NUL 等）时原样返回，绝不抛。
+
+    与 file_tools 的索引/回读共用 _canonical_path，保证同一条路径在「写入 file_refs」
+    与「从 process_trace 取 file_path」两侧算出的键逐字一致。
+    """
+    path = _str(raw_path).strip()
+    if not path:
+        return ""
+    try:
+        return _canonical_path(path)
+    except Exception as exc:  # noqa: BLE001 —— 路径规范化失败必须降级而非中断整轮上下文
+        logger.debug("文件地址规范化失败，按原样使用：%s（%s）", path, exc)
+        return path
+
+
+def _trace_file_refs(process_trace) -> list:
+    """抽出本轮读到的文件地址：[{"path": 规范化绝对路径, "name": 文件名}]。
+
+    取自 tool_call 的参数（覆盖 read_file_full / read_file_preview，两者的地址都在
+    arguments.file_path 里）与 tool_result 显式记录的 file_path；按规范化路径去重保序。
+    """
+    if not process_trace:
+        return []
+    refs: list = []
+    seen: set[str] = set()
+
+    def _add(raw_path) -> None:
+        canonical = _canonical(raw_path)
+        if not canonical or canonical in seen:
+            return
+        seen.add(canonical)
+        refs.append({"path": canonical, "name": Path(canonical).name})
+
+    for entry in process_trace:
+        if not isinstance(entry, dict):
+            continue
+        kind = entry.get("kind")
+        if kind == "tool_call":
+            # 写入的文件不计入 file_refs：它是模型自己的产物，正文就在同轮 tool_call 参数里。
+            # 计入会导致此后每一轮都按地址重新读盘、把自己的输出重复灌回上下文
+            # （每个文件每轮最高 HISTORY_FILE_TEXT_CAP 字）。
+            if _str(entry.get("name")) == WRITE_FILE_TOOL_NAME:
+                continue
+            _add((entry.get("arguments") or {}).get("file_path"))
+        elif kind == "tool_result":
+            _add(entry.get("file_path"))
+    return refs
+
+
+def _trace_file_full_text(process_trace, canonical_path: str) -> str:
+    """从 process_trace 里取某个文件当时读到的全文（按地址读盘失败时的兜底）。
+
+    新版 read_file_full 与旧版 read_file 的 tool_result 都带 file_path + full_text，
+    路径都经 _canonical_path 规范化，故能与此处入参逐字比对。
+    """
+    if not process_trace:
+        return ""
+    for entry in process_trace:
+        if not isinstance(entry, dict) or entry.get("kind") != "tool_result":
+            continue
+        if _str(entry.get("file_path")) != canonical_path:
+            continue
+        full = _str(entry.get("full_text"))
+        if full:
+            return full
+    return ""
+
+
+def _load_history_file_text(ref: dict, process_trace) -> str:
+    """按地址取一份文件的正文（供跨轮回带），带截断与兜底。
+
+    主路径是重新读盘（文件改了就读到新内容）；以下情况改用本行 process_trace 里
+    该文件当时的 full_text：
+      - 文件已删除 / 无权限 / 路径失效；
+      - 非纯文本后缀（docx、pdf 等，硬按 utf-8 读只会得到乱码）；
+      - 读到了但内容为空。
+    任何异常都不外抛——单份文件读不到不该拖垮整轮上下文组装。
+    """
+    path = _str(ref.get("path"))
+    if not path:
+        return ""
+    if Path(path).suffix.lower() in _TEXT_FILE_SUFFIXES:
+        try:
+            # 只读到截断上限的两倍：够判断是否截断，又不会把超大文件整个读进内存。
+            read_limit = HISTORY_FILE_TEXT_CAP * 2 if HISTORY_FILE_TEXT_CAP > 0 else -1
+            with Path(path).open("r", encoding="utf-8", errors="ignore") as fh:
+                text = fh.read(read_limit)
+            if text.strip():
+                return _truncate(text, HISTORY_FILE_TEXT_CAP)
+        except Exception as exc:  # noqa: BLE001 —— 见 docstring：绝不外抛
+            logger.info("跨轮回带：按地址读取 %s 失败（%s），改用过程记录兜底", path, exc)
+    return _truncate(_trace_file_full_text(process_trace, path), HISTORY_FILE_TEXT_CAP)
+
+
+def history_file_texts(row: dict) -> list:
+    """把一行历史的文件地址解析成正文：[{path, name, text}]（按地址取不到则 text 为空串）。
+
+    供 /history 直接给出「通过地址获取到的文件文本」，与 prepare_context 的回带同源，
+    保证接口看到的就是模型将看到的。新行读 file_refs 列，老行现算 process_trace。
+    """
+    refs = row.get("file_refs") or _trace_file_refs(row.get("process_trace"))
+    out = []
+    for ref in refs:
+        if not isinstance(ref, dict):
+            continue
+        out.append(
+            {
+                "path": _str(ref.get("path")),
+                "name": _str(ref.get("name")),
+                "text": _load_history_file_text(ref, row.get("process_trace")),
+            }
+        )
+    return out
+
+def _tool_args(entry: dict) -> dict:
+    """把 trace 里的工具参数归一成 dict。
+
+    langchain 序列化 tool_calls 时对 args 直接 json.dumps：args 若是字符串，会写出
+    「"{\\"query\\":…}"」这种双重编码的假 JSON。老行的 arguments 可能是字符串，故统一
+    解析成 dict；解析不出就给空 dict（宁可少一次参数，也不要送出结构非法的请求）。
+    """
+    args = entry.get("arguments")
+    if isinstance(args, dict):
+        return args
+    if isinstance(args, str):
+        try:
+            parsed = json.loads(args)
+        except (TypeError, ValueError):
+            return {}
+        return parsed if isinstance(parsed, dict) else {}
+    return {}
+
+
+def _reasoning_kwargs(reasoning: str) -> dict:
+    """把一段推理挂成 additional_kwargs（llm_patch 据此写回请求体的 reasoning_content）。
+
+    空串等于不挂：llm_patch 的判据是 `if rc`，挂空串既不会进请求体，又让「这一轮到底
+    有没有推理」在本地看起来像有。
+    """
+    if not reasoning:
+        return {}
+    return {"reasoning_content": _truncate(reasoning, HISTORY_REASONING_CAP)}
+
+
+def _tool_message_content(entry: dict, cap: int) -> str:
+    """还原「当时那次工具返回的原文」——即真正喂回模型的那段文本。
+
+    read_file_full 是例外：它的 output 只是「已读取全文 N 字：xxx」的短摘要，真正喂回
+    模型的全文在 full_text 里（见 tools_node）。旧 read_file 正好相反——喂回模型的是
+    digest（存在 output 里），full_text 反而只是存档。两个工具方向相反，不区分就会
+    回带错内容。
+    """
+    if _str(entry.get("name")) == "read_file_full":
+        full = _str(entry.get("full_text"))
+        if full:
+            return _truncate(full, cap)
+    return _truncate(_str(entry.get("output")), cap)
+
+
+def _attach_result(calls: list, entry: dict) -> None:
+    """把一条 tool_result 挂到它对应的调用上。
+
+    配对优先级：显式 tool_call_id > 同名的未配对调用 > 最早的未配对调用。
+    新行有 id，第一条就命中。老行没存 id，只能按位置猜——「同名的第一个」比老写法
+    「永远填最后一条」更接近真相：一个单元里连调 4 次 retrieve_memory 时，老写法会把
+    4 条结果全算到最后一次调用上，前三次反而没有结果。
+    猜错也不会拼出非法消息：没配上结果的调用在 _native_turn 里会被整条丢掉。
+    """
+    call_id = _str(entry.get("tool_call_id"))
+    if call_id:
+        for call in calls:
+            if call["id"] == call_id:
+                if call["result"] is None:
+                    call["result"] = entry
+                return
+        # id 对不上（不应发生）：落到下面的按位置兜底，绝不新造一条无主调用
+    name = _str(entry.get("name"))
+    for call in calls:
+        if call["result"] is None and call["name"] == name:
+            call["result"] = entry
+            return
+    for call in calls:
+        if call["result"] is None:
+            call["result"] = entry
+            return
+
+
+def _trace_tool_groups(process_trace, row_id) -> tuple:
+    """把一行 trace 切成「思考单元」序列，并给出尾段推理。
+
+    一个思考单元 = 一次 think 的产物：它的推理 +（带工具时的）前置正文 + 它发起的工具
+    调用及结果。trace 的形状由 think_node/tools_node 决定，恒为：
+
+        reasoning → [think_text] → tool_call… → tool_result… → reasoning → …
+
+    故「遇到 reasoning 就开新单元」。最后一个没有工具调用的单元就是出最终答案的那次
+    think，它的推理单独返回（正文由 assistant_message 承担，不在 trace 里）。
+
+    return: (groups, tail_reasoning)
+        groups[i] = {"reasoning": str, "content": str,
+                     "calls": [{"id","name","args","result": 结果条目或 None}]}
+    """
+    groups: list = []
+    call_seq = 0
+
+    def _current() -> dict:
+        if not groups:
+            groups.append({"reasoning": "", "content": "", "calls": []})
+        return groups[-1]
+
+    for entry in process_trace:
+        if not isinstance(entry, dict):
+            continue
+        kind = entry.get("kind")
+        if kind == "reasoning":
+            groups.append(
+                {"reasoning": _str(entry.get("text")), "content": "", "calls": []}
+            )
+        elif kind == "think_text":
+            _current()["content"] += _str(entry.get("text"))
+        elif kind == "tool_call":
+            call_seq += 1
+            _current()["calls"].append(
+                {
+                    # 老行的 trace 没存 id，而 langchain 序列化 tool_calls 时 id 是必填
+                    # （_lc_tool_call_to_openai_tool_call 直接取 tool_call["id"]）。故按
+                    # 「行号 + 本行序号」合成一个确定性 id——它是协议标识符，不是伪造的
+                    # 过程内容，且同一行每次算出来都一样，可重复。
+                    "id": _str(entry.get("id")) or f"call_hist_{row_id}_{call_seq}",
+                    "name": _str(entry.get("name")),
+                    "args": _tool_args(entry),
+                    "result": None,
+                }
+            )
+        elif kind == "tool_result":
+            _attach_result(_current()["calls"], entry)
+
+    tail_reasoning = ""
+    if groups and not groups[-1]["calls"]:
+        tail_reasoning = groups.pop()["reasoning"]
+    return groups, tail_reasoning
+
+
+def _validate_tool_pairing(messages: list) -> str:
+    """校验一批消息的工具配对合法性：合法返回空串，否则返回人话原因。
+
+    这是硬约束：assistant.tool_calls 的每个 id 必须在紧随其后有且仅有一条 tool 消息
+    应答，且不允许无主的 tool 消息。违反就是 400，而 400 会让**该会话此后每一轮**都发
+    不出去（那几行历史永远在）。离线验证与线上兜底共用这一份判据，避免「离线过了线上
+    400」。
+    另外要求「带 tool_calls 的 assistant 必须挂着非空推理」：官方要求历史轮次的
+    reasoning_content 完整回传，缺了可能被拒。真遇到就整轮降级（见 _native_turn），
+    而不是编一段占位推理——那正是本次要拆掉的反模式。
+    """
+    pending: list = []
+    for msg in messages:
+        if isinstance(msg, AIMessage):
+            calls = msg.tool_calls or []
+            if calls and not (msg.additional_kwargs or {}).get("reasoning_content"):
+                return "带 tool_calls 的 assistant 没有 reasoning_content"
+            for call in calls:
+                call_id = call.get("id")
+                if not call_id:
+                    return "tool_call 缺 id"
+                if not isinstance(call.get("args"), dict):
+                    return f"tool_call {call_id} 的 args 不是 dict"
+                pending.append(call_id)
+        elif isinstance(msg, ToolMessage):
+            call_id = getattr(msg, "tool_call_id", None)
+            if call_id not in pending:
+                return f"tool 消息 {call_id} 找不到对应的 tool_call"
+            pending.remove(call_id)
+    if pending:
+        return f"有 {len(pending)} 个 tool_call 没有收到结果"
+    return ""
+
+
+def _native_turn(row: dict, row_id) -> list:
+    """把一行历史还原成原生消息序列（不含该行的用户输入）。
+
+    L0 轨迹完整 → [assistant(tool_calls) + tool…]… + assistant(最终答案)，
+    推理挂在 reasoning_content 上，由 llm_patch 写回请求体。
+    老行（无 process_trace）→ 只有最后一条 assistant，推理取 think_content 列；
+    **绝不凭空造 tool 消息**——造不出合法的 tool_call_id，也违背「不伪造过程记录」。
+    轨迹残缺时按降级阶梯走，最差退化为「只有最终答案的一条 assistant」。
+    """
+    assistant = _clean_history_text(_str(row.get("assistant_message")).strip())
+    think = _clean_history_text(
+        _str(row.get("think_content") or _trace_think_text(row.get("process_trace")))
+    )
+    process_trace = row.get("process_trace")
+    if not process_trace:
+        return [AIMessage(content=assistant, additional_kwargs=_reasoning_kwargs(think))]
+
+    groups, tail_reasoning = _trace_tool_groups(process_trace, row_id)
+    messages: list = []
+    for group in groups:
+        # L1/L2：只还原「拿到了结果的调用」。同组里没结果的调用当作没发生过——因为
+        # assistant.tool_calls 与 tool 消息必须一一对应，少一条结果就得连那条调用一起丢。
+        paired = [c for c in group["calls"] if c["result"] is not None]
+        if not paired:
+            continue
+        messages.append(
+            AIMessage(
+                content=_str(group["content"]),
+                tool_calls=[
+                    {
+                        "name": call["name"],
+                        "args": call["args"],
+                        "id": call["id"],
+                        "type": "tool_call",
+                    }
+                    for call in paired
+                ],
+                additional_kwargs=_reasoning_kwargs(
+                    _clean_history_text(group["reasoning"])
+                ),
+            )
+        )
+        messages.extend(
+            ToolMessage(
+                content=_tool_message_content(call["result"], HISTORY_TOOL_RESULT_CAP),
+                tool_call_id=call["id"],
+                name=call["name"],
+            )
+            for call in paired
+        )
+    messages.append(
+        AIMessage(
+            content=assistant,
+            additional_kwargs=_reasoning_kwargs(_clean_history_text(tail_reasoning)),
+        )
+    )
+
+    # L3：仍然不合法就整轮退化。工具配对是链式约束，局部修只会把非法形态往后推，
+    # 退化成 [user, assistant(最终答案)] 反而是唯一稳定的形态（老行的老待遇）。
+    reason = _validate_tool_pairing(messages)
+    if reason:
+        logger.warning(
+            "跨轮还原降级：第 %s 行工具轨迹不合法（%s），本轮只回带最终答案",
+            row_id,
+            reason,
+        )
+        return [AIMessage(content=assistant, additional_kwargs=_reasoning_kwargs(think))]
+    return messages
+
+
+_COMPRESSED_PREFIX = "[COMPRESSED_HISTORY]"
+
+
+def _strip_summary_prefix(text: str) -> str:
+    """剥掉摘要正文开头的 [COMPRESSED_HISTORY] 前缀。
+
+    写入侧（compress_history）保留这个前缀是有用的审计标记——DB 里一眼看出这行是摘要。
+    但它对模型没有意义，进 system 之前去掉。
+    """
+    if text.startswith(_COMPRESSED_PREFIX):
+        text = text[len(_COMPRESSED_PREFIX):]
+    return text.strip()
+
+
+def _summary_block(summary: str) -> str:
+    """把压缩摘要包装成 system 里的一段（不单独成条，见 prepare_context）。"""
+    if not summary:
+        return ""
+    return (
+        "以下是本次对话早期的压缩摘要，用于延续更早的记忆。它是对早期对话的归纳，"
+        "不是用户说过的话：不要向用户复述它，也不要模仿它的格式。\n"
+        f"{summary}"
+    )
+
+
+async def prepare_context(state: ChatState) -> dict:
     """节点一：组装对话黑板 dialogue（一次完成，本轮不再变）。
 
-    - persona SystemMessage（非空才注入）；
-    - 跨轮历史：每轮 = 用户 HumanMessage + assistant AIMessage（若该轮用过工具，
-      在最终答案前并入工具结果的紧凑文本——注意不带思考/推理，见约定）；
+    历史按**原生消息**还原，不再把过程压成散文塞进 assistant 正文——那样做会让模型看到
+    一组「我上轮说过的话恰好长这样」的格式范例，于是模仿着把过程和推理写进 content，
+    再入库、再被当范例回带（实测已发生的正反馈，见 _strip_leaked_sections）。
+
+    - persona SystemMessage（非空才注入），**活跃摘要并入这一条**：摘要不是「某个用户
+      说了什么」，独自成条会造出第二条 system；
+    - 跨轮历史：**只取同一会话**、且未被压缩的行（is_active=1 AND is_compressed=0），
+      每轮 = 用户 HumanMessage + 原生消息序列（见 _native_turn）：assistant(tool_calls)
+      + tool… + assistant(最终答案)，推理挂在 reasoning_content 上；
     - 末尾追加当前用户输入。
     同时把 tool_ctx / trace 复位、tool_rounds 归零。
+
+    组装前先取本会话的压缩锁：若上一轮触发了后台压缩且尚未完成，本轮在此挂起等待，
+    保证读到的是压缩后的新鲜上下文（超时则放行，见下）。
     """
+    # 只锁「读历史」这一段，不锁整轮——整轮持锁会把同会话对话串行化。
+    # 超时放行是刻意的保险：宁可偶发读到旧上下文，也不能因一次卡死的压缩让该会话
+    # 再也无法对话（COMPRESSION_LOCK_TIMEOUT，默认 30s）。
+    # 一律用 async with（不手工 acquire/release）：压缩任务被取消/抛异常时也能靠
+    # __aexit__ 释放锁，否则该会话后续每一轮都会永久挂死。
+    session_id = state.get("session_id")
+    rows = None
+    try:
+        async with asyncio.timeout(COMPRESSION_LOCK_TIMEOUT):
+            async with _session_lock(session_id):
+                rows = fetch_context_rows(session_id)
+    except TimeoutError:
+        logger.warning(
+            "等待压缩锁超时（%.0fs），本轮按未压缩的上下文继续 session=%s",
+            COMPRESSION_LOCK_TIMEOUT,
+            session_id,
+        )
+    if rows is None:
+        # 走到这里有两种可能：等锁超时（降级不持锁读），或取到行之后才越界超时
+        # （context manager 已按序退出、锁已释放，重读一次代价可忽略）。
+        rows = fetch_context_rows(session_id)
+
     dialogue: list = []
+    summary_text = ""
 
-    if PERSONA_PROMPT:
-        dialogue.append(SystemMessage(content=PERSONA_PROMPT))
-
-    for row in fetch_history_rows(HISTORY_LIMIT):
+    for row in rows:
+        if row.get("is_summary"):
+            # 每会话至多一条活跃摘要。不在这里单独成条，而是并进下面的头部 system。
+            summary_text = _strip_summary_prefix(_str(row.get("assistant_message")))
+            continue
         user = (row.get("user_message") or "").strip()
         assistant = (row.get("assistant_message") or "").strip()
         if not user and not assistant:
             continue
         dialogue.append(HumanMessage(content=user))
-        tool_text = _history_tool_text(row.get("process_trace"))
-        content = (tool_text + "\n\n" if tool_text else "") + assistant
-        dialogue.append(AIMessage(content=content))
+        dialogue.extend(_native_turn(row, row.get("id")))
+
+    # 头部 system = persona + 压缩摘要，合成同一条：请求里保持「恰好一条 system 且在
+    # 首位」——DeepSeek 文档示例只有这一种形态。_with_answer_note 追加的输出约定会落
+    # 在它的末尾，作为最后一条指令反而更利。
+    head = "\n\n".join(
+        part for part in (PERSONA_PROMPT, _summary_block(summary_text)) if part
+    )
+    if head:
+        dialogue.insert(0, SystemMessage(content=head))
 
     # 当前用户输入单独放在末尾（不重复进入历史块）
     dialogue.append(HumanMessage(content=state["user_message"]))
+
+    # 线上兜底：每一行还原时已各自校验过，这里再对整条请求验一次——跨行 id 串味、日后
+    # 新增的拼接逻辑都只会在这一层露头。真报出来就是 400 前夜的信号，用 error 级别。
+    pairing = _validate_tool_pairing(dialogue)
+    if pairing:
+        logger.error(
+            "组装出的请求工具配对不合法（%s），本轮可能被 API 拒绝 session=%s",
+            pairing,
+            session_id,
+        )
 
     return {
         "dialogue": dialogue,
@@ -248,6 +967,7 @@ async def think_node(state: ChatState, config: RunnableConfig) -> dict:
     else:
         reasoning_parts: list[str] = []
         content_parts: list[str] = []
+        sent = ""  # 已推送出去的清洗后正文，流式增量推送的基准
         acc = None
         async for chunk in model.astream(model_messages):
             rc = _str((chunk.additional_kwargs or {}).get("reasoning_content"))
@@ -257,11 +977,23 @@ async def think_node(state: ChatState, config: RunnableConfig) -> dict:
             text = _text_of(chunk.content)
             if text:
                 content_parts.append(text)
-                await emit("message", {"text": text})
+                # 清洗必须在推送之前：前端气泡用的是流式累积文本（finalizeTurn 取
+                # turn.aiText），必须与刷新后按 DB 还原的正文是同一份，否则实时有标题、
+                # 刷新后没标题。_settled_len 保证首行定型前不判、不推。
+                raw = "".join(content_parts)
+                clean = _strip_leaked_sections(raw) if _settled_len(raw) else None
+                if clean is not None and clean.startswith(sent) and len(clean) > len(sent):
+                    await emit("message", {"text": clean[len(sent):]})
+                    sent = clean
             acc = chunk if acc is None else acc + chunk
         calls = (acc.tool_calls or []) if rounds < MAX_TOOL_ROUNDS else []
         reasoning = "".join(reasoning_parts)
         content = "".join(content_parts)
+        # 收尾补推：首行始终没定型（整段只有标题行）时上面一个字都没推，这里把最终
+        # 文本补齐，保证气泡 == 落库值。正常情况下 sent 已是最新，这段不发事件。
+        final = _strip_or_keep(content)
+        if final.startswith(sent) and len(final) > len(sent):
+            await emit("message", {"text": final[len(sent):]})
 
     # 更新黑板：trace 记录本次推理（有工具时连前置正文一并记）；工具/答案二选一
     trace = list(state.get("trace", []))
@@ -274,6 +1006,8 @@ async def think_node(state: ChatState, config: RunnableConfig) -> dict:
         # 它不是最终答案：不入 ai_response，只记 trace(think_text) 供刷新还原；同时
         # 原样作为 assistant 正文喂回下一轮，与 DeepSeek 规范
         # “assistant = content + reasoning_content + tool_calls”逐字对齐。
+        # 清洗同正文：它也会跨轮回带、也会被前端面板展示。
+        content = _strip_or_keep(content)
         if content:
             trace.append({"kind": "think_text", "text": content})
         kwargs = {"reasoning_content": reasoning} if reasoning else {}
@@ -283,7 +1017,18 @@ async def think_node(state: ChatState, config: RunnableConfig) -> dict:
         updates["tool_ctx"] = new_tool_ctx
         return updates
 
-    updates["ai_response"] = content or ""
+    # 落库前清洗：剥掉模仿回带块写出的过程小节标题。这里是权威值（非流式路径也走这），
+    # 与流式侧推出去的文本必须一致，否则刷新前后两个样。
+    answer = _strip_or_keep(content)
+    if answer != content:
+        # 这是判断根因有没有修好的仪表：范式拆掉后应迅速收敛到零。持续出现说明
+        # ANSWER_NOTE 压不住，或者又冒出了新的模仿源。
+        logger.warning(
+            "正文出现模仿回带块的分节标题，已剥离 %s 字 session=%s",
+            len(content) - len(answer),
+            state.get("session_id"),
+        )
+    updates["ai_response"] = answer
     return updates
 
 
@@ -303,11 +1048,18 @@ async def tools_node(state: ChatState, config: RunnableConfig) -> dict:
     trace = list(state.get("trace", []))
 
     for c in calls:
-        entry = {
-            "kind": "tool_call",
-            "name": c.get("name", ""),
-            "arguments": c.get("args", {}),
-        }
+        name = c.get("name", "")
+        args = c.get("args", {}) or {}
+        # write_file 的 content 是整篇正文：原样进 trace 会一路灌进 process_trace(DB 列)、
+        # SSE 事件、前端工具卡、浏览器 localStorage，还会被压缩提示词 _trace_tool_calls 读走。
+        # 正文本身已经落盘，trace 只是过程记录，故只留一段摘要。
+        # 必须新建 dict：args 还挂在待回喂给模型的 AIMessage 上，原地改它会毁掉下一轮的工具调用参数。
+        # 截断放在 emit 之前，实时视图与「刷新后按 DB 还原」才渲染得一样。
+        if name == WRITE_FILE_TOOL_NAME and isinstance(args.get("content"), str):
+            args = {**args, "content": _truncate(args["content"], WRITE_TRACE_CONTENT_CAP)}
+        # id 必须落 trace：跨轮回带要把这轮还原成原生 assistant(tool_calls)+tool 消息，
+        # 而 tool_call_id 是配对硬约束（缺了就只能靠位置猜，某次工具抛异常写一半就错位）。
+        entry = {"kind": "tool_call", "id": c.get("id"), "name": name, "arguments": args}
         trace.append(entry)
         if emit is not _noop:
             await emit("tool_call", {"name": entry["name"], "arguments": entry["arguments"]})
@@ -316,19 +1068,105 @@ async def tools_node(state: ChatState, config: RunnableConfig) -> dict:
     tool_output = await _tool_node.ainvoke({"messages": msgs}, config)
     out_msgs = list(tool_output["messages"])
 
+    # read_file 截断拆分：主进程 @tool 返回全文，这里把成功读取的文件把「前
+    # READ_FILE_PREVIEW_CHARS 字摘要 + 截断标记」喂回模型（下轮/跨轮只看到摘要，
+    # 不再全文爆炸）；全文则入 trace/SSE/DB 供前端展示与审计，并异步向量化建索引。
+    trimmed = out_msgs if not calls else []
     if calls:
         id2name = {c.get("id"): c.get("name", "") for c in calls}
+        id2args = {c.get("id"): (c.get("args") or {}) for c in calls}
         for m in out_msgs:
             name = getattr(m, "name", None) or id2name.get(
                 getattr(m, "tool_call_id", None), ""
             )
             output = _text_of(m.content)
-            trace.append({"kind": "tool_result", "name": name, "output": output})
-            if emit is not _noop:
-                await emit("tool_result", {"name": name, "output": output})
+            args = id2args.get(getattr(m, "tool_call_id", None)) or {}
+            # read_file_full 全文直注：ToolMessage 原样全文喂回模型（本需求核心，不截断）；
+            # trace/SSE 按前端既有 schema 拆两段——output=短摘要、full_text=全文。必须压短
+            # output：前端 displayToolPayload 优先展示 full_text，且只对 full_text 做
+            # MAX_TOOL_FULL_TEXT 截断，output 无上限且会原样进 localStorage。
+            if name == "read_file_full" and output and not is_file_read_error(output):
+                # file_path 必须落 trace：跨轮回带靠它把「文件地址」存进 file_refs 列，
+                # 并在读盘失败时用它回查本条的 full_text。缺它则整个回带链路对该工具失效。
+                file_path = _canonical(args.get("file_path"))
+                fname = Path(file_path).name or "未知文件"
+                summary = f"已读取全文 {len(output)} 字：{fname}"
+                trace.append(
+                    {
+                        "kind": "tool_result",
+                        "tool_call_id": getattr(m, "tool_call_id", None),
+                        "name": name,
+                        "output": summary,
+                        "full_text": output,
+                        "file_path": file_path,
+                    }
+                )
+                if emit is not _noop:
+                    await emit(
+                        "tool_result",
+                        {
+                            "name": name,
+                            "output": summary,
+                            "full_text": output,
+                            "file_path": file_path,
+                        },
+                    )
+                trimmed.append(m)
+            # 旧 RAG 版 read_file（当前未绑定，保留此分支以便回切）：摘要喂模型 +
+            # 全文入 trace/SSE + 后台向量化索引
+            elif (
+                RAG_ENABLED
+                and name == "read_file"
+                and output
+                and not is_file_read_error(output)
+            ):
+                handled = await handle_read_file_result(
+                    _str(args.get("file_path", "")), output
+                )
+                trace.append(
+                    {
+                        "kind": "tool_result",
+                        "tool_call_id": getattr(m, "tool_call_id", None),
+                        "name": name,
+                        "output": handled["digest"],
+                        "full_text": handled["full_text"],
+                        "file_path": handled.get("file_path"),
+                        "chunk_count": handled.get("chunk_count", 0),
+                    }
+                )
+                if emit is not _noop:
+                    await emit(
+                        "tool_result",
+                        {
+                            "name": name,
+                            "output": handled["digest"],
+                            "full_text": handled["full_text"],
+                            "file_path": handled.get("file_path"),
+                        },
+                    )
+                trimmed.append(
+                    ToolMessage(
+                        content=handled["digest"],
+                        tool_call_id=m.tool_call_id,
+                        name=name,
+                    )
+                )
+            else:
+                # 其它工具 / read_file 错误串 / RAG 关闭：保持原文喂回
+                trace.append(
+                    {
+                        "kind": "tool_result",
+                        "tool_call_id": getattr(m, "tool_call_id", None),
+                        "name": name,
+                        "output": output,
+                    }
+                )
+                if emit is not _noop:
+                    await emit("tool_result", {"name": name, "output": output})
+                trimmed.append(m)
 
     return {
-        "tool_ctx": tool_ctx + out_msgs,
+        "tool_ctx": tool_ctx + trimmed,
         "trace": trace,
         "tool_rounds": state.get("tool_rounds", 0) + 1,
     }
@@ -346,19 +1184,294 @@ def route_after_think(state: ChatState) -> str:
     return "store"
 
 
-def store_context(state: ChatState) -> dict:
+def store_context(state: ChatState, config: RunnableConfig) -> dict:
     """节点四：本轮（用户输入 + 最终答案 + 过程记录 trace）一次写入数据库。
 
     assistant_message 只存最终答案；思考与工具有序记录存 process_trace（JSON），
-    供刷新还原与跨轮工具结果回带。老代码 fetch_history（拍平 user/assistant）不再被
-    本工作流使用——跨轮上下文由 prepare_context 走 fetch_history_rows 重建。
+    供刷新还原与跨轮工具结果回带。
+    同时把同一份 trace 投影成三列：think_content（深度思考全文）、tool_output
+    （工具调用与结果）、file_refs（读到的文件地址）——prepare_context 优先读这三列
+    重建跨轮上下文，读不到（老行）才现算 process_trace。两处并存是有意的：前者服务
+    前端展示，后者服务上下文组装，前端因此零改动。
+    老代码 fetch_history（拍平 user/assistant）不再被本工作流使用——跨轮上下文由
+    prepare_context 走 fetch_context_rows 重建（它按压缩状态过滤）。
+    本轮同时打上 session_id，使后续同会话的 prepare_context 能取回它。
     """
-    store_conversation(
+    trace = state.get("trace") or []
+    stored_id = store_conversation(
         state["user_message"],
         state.get("ai_response", ""),
-        process_trace=state.get("trace") or None,
+        process_trace=trace or None,
+        session_id=state.get("session_id"),
+        think_content=_trace_think_text(trace),
+        tool_output=_trace_tool_text(trace),
+        file_refs=_trace_file_refs(trace),
     )
+    # 把本轮的库内 id 交给下游：/chat/stream 的 done 事件要带它回前端，前端据此把
+    # 「修改 / 重新生成」按钮锚定到具体行（回退接口按 id 定位，见 database.rewind_session）。
+    # 同一份结果同时投进端点的信箱：取消可能恰好落在这次写库之后，此时图任务的最终 state
+    # 拿不到了（没有 checkpointer），端点只能靠这个信箱知道「已经存了」（见 _get_result_sink）。
+    sink = _get_result_sink(config)
+    if sink is not None:
+        sink["stored_id"] = stored_id
+        sink["ai_response"] = state.get("ai_response", "")
+    return {"stored_id": stored_id}
+
+
+# ── 上下文压缩 ──────────────────────────────────────────────────────
+# 每轮结束按字符数估算上下文规模，越阈值才调一次 LLM 把早期轮次压成摘要。
+#
+# 并发模型：**本轮不等，下一轮等**。压缩在后台跑（触发它的那一轮照常立即回 done），
+# 但 prepare_context 会取同一把会话锁，所以触发压缩之后的那一轮必定等到压缩完成
+# 才组装上下文——用锁买的是「上下文新鲜度」。
+#
+# 顺带澄清：DB 层面本来不会因并发而紊乱。每次写入都是独立事务；压缩在 T0 读到的 id
+# 是已提交的，期间 store_context 新写入的轮次 id 更大、不会被误标。「每会话至多一条
+# 活跃摘要」也由 is_compressed 语义结构性地保证（新摘要写入的同时旧摘要被标记，
+# 同一事务内完成）。所以跳过式并发控制的唯一代价只是下一轮读到压缩前的旧上下文。
+_SESSION_LOCKS: dict[str, asyncio.Lock] = {}
+
+# 后台压缩任务的强引用：不持有的话可能被 GC 提前回收，压缩悄悄不执行。
+# 数量等于同时在跑的压缩数（极少），MVP 不清理。
+_COMPRESS_TASKS: set[asyncio.Task] = set()
+
+
+def _session_lock(session_id) -> asyncio.Lock:
+    """取本会话的压缩锁（按需创建）。
+
+    dict + setdefault 在单线程事件循环里是原子的，不需要额外加锁保护注册表本身。
+    锁一旦创建就不移除：只能在 locked() 为假时删，而并发窗口里早删会让两轮各自
+    拿到不同的锁、失去互斥，得不偿失。
+    """
+
+    # setdefault 的原子性：字典的 setdefault 在单线程事件循环中不会被打断，因此并发调用时同一会话只会得到同一把锁。
+    return _SESSION_LOCKS.setdefault(_str(session_id) or "__no_session__", asyncio.Lock())
+
+
+def _format_compaction_input(summaries: list, older: list) -> str:
+    """拼压缩提示词的正文：旧摘要（若有）+ 每条待压轮次的 user/assistant/工具结论。"""
+    chunks: list = []
+    for row in summaries:
+        text = (row.get("assistant_message") or "").strip()
+        if text:
+            chunks.append(f"【已有摘要】\n{text}")
+
+    for row in older:
+        user = (row.get("user_message") or "").strip()
+        assistant = (row.get("assistant_message") or "").strip()
+        part = f"[用户] {user}" if user else "[用户] （空）"
+        if assistant:
+            part += f"\n[AI] {assistant}"
+        calls = _trace_tool_calls(row.get("process_trace"))
+        if calls:
+            lines = []
+            for c in calls:
+                try:
+                    arg_text = json.dumps(c["args"], ensure_ascii=False)
+                except (TypeError, ValueError):
+                    arg_text = str(c["args"])
+                lines.append(f"  - {c['name']}（{arg_text}）：{c['result_summary']}")
+            part += "\n[工具结论]\n" + "\n".join(lines)
+        chunks.append(part)
+
+    return "\n\n".join(chunks)
+
+
+# 定义异步函数 compress_history，用于将会话中较早的轮次压缩成一条摘要
+async def compress_history(session_id: str) -> None:
+    """
+    param: session_id - 会话 ID，用于定位要压缩的上下文
+    做什么的: 把本会话较早的轮次（超出保留窗口的）压成一条摘要，并原样保留被压掉的原始行
+    大致流程与解释:
+        1. 获取会话锁，防止与 prepare_context 并发（下一轮会挂起等它跑完）
+        2. 从数据库取出所有上下文行，分为摘要行和普通轮次行
+        3. 根据 RECENT_ROUNDS_KEEP 计算可压缩的较早轮次
+        4. 若没有可压轮次，记录日志并返回
+        5. 格式化压缩输入，调用 LLM 生成摘要
+        6. 若失败或摘要为空，记录日志并返回
+        7. 给摘要加前缀，收集被压缩行的 ID，存入数据库
+        8. 记录完成日志
+    return: None
+    """
+    # 使用会话锁，保证同一会话的压缩与上下文准备不会并发执行
+    async with _session_lock(session_id):
+        # 从数据库获取该会话的所有上下文行
+        rows = fetch_context_rows(session_id)
+        # fetch_context_rows 返回: List[dict]，每行包含 id、is_summary 等字段
+
+        # 筛选出所有摘要行
+        summaries = [r for r in rows if r.get("is_summary")]
+        # 筛选出所有普通轮次行（非摘要）
+        turns = [r for r in rows if not r.get("is_summary")]
+
+        # 根据保留最近 N 轮的配置，计算哪些轮次属于“较早”可压缩部分
+        # 如果 RECENT_ROUNDS_KEEP > 0，则保留最后 N 轮，其余为 older
+        # 否则所有轮次都可压缩
+        older = turns[:-RECENT_ROUNDS_KEEP] if RECENT_ROUNDS_KEEP > 0 else turns
+
+        # 如果没有可压缩的轮次（都在保留窗口内）
+        if not older:
+            # 没有可压的轮次就什么都不做：只为了把一条旧摘要重写一遍而白调一次 LLM
+            # 没有意义（摘要本身不参与「保留最近 N 轮」的计数）。
+            # 记 INFO 而非 DEBUG：上面那条「已越线」是 INFO，若这里不跟进一条，日志里就会
+            # 留下一个没有下文的「越线」，看不出是「没东西可压」还是「压完没记」。
+            logger.info(
+                "上下文越线但无可压轮次（%s 轮均在保留窗口内），跳过压缩 session=%s",
+                len(turns),
+                session_id,
+            )
+            # 直接返回，不进行压缩
+            return
+
+        # 将旧摘要和较早轮次格式化为压缩提示词
+        prompt = _format_compaction_input(summaries, older)
+        # _format_compaction_input 返回: str，格式化后的压缩输入文本
+
+        # 记录压缩前输入的长度，用于后续日志对比
+        before = len(prompt)
+
+        # 尝试调用 LLM 生成摘要
+        try:
+            # 调用 LLM 压缩模型，传入系统提示和用户提示
+            resp = await _llm_compress.ainvoke(
+                [
+                    SystemMessage(content=COMPRESS_SYSTEM_PROMPT),
+                    HumanMessage(content=prompt),
+                ]
+            )
+            # _llm_compress.ainvoke 返回: AIMessage 对象
+            # 从响应中提取文本内容并去除首尾空白
+            summary_text = _text_of(resp.content).strip()
+            # _text_of 返回: str，抽取出的纯文本
+        except Exception:
+            # 如果 LLM 调用失败，记录异常并保留原上下文，本轮不压缩
+            logger.exception("压缩调用 LLM 失败，本轮保留原上下文 session=%s", session_id)
+            return
+
+        # 如果 LLM 返回的摘要为空
+        if not summary_text:
+            # 记录警告日志，放弃本轮压缩
+            logger.warning("压缩返回空摘要，放弃本轮压缩 session=%s", session_id)
+            return
+
+        # 给摘要添加统一前缀，让模型能一眼看出这是一段归纳（不是某人说过的话），
+        # 也便于前端/排查识别。
+        stored = f"[COMPRESSED_HISTORY]\n{summary_text}"
+
+        # 收集所有被压缩的轮次 ID 和旧摘要 ID，用于在数据库中标记为已压缩
+        compressed_ids = [r["id"] for r in older] + [r["id"] for r in summaries]
+
+        # 将新摘要存入数据库，并把这些被压缩的行标记为已压缩
+        store_compaction(session_id, stored, compressed_ids)
+        # store_compaction 返回: None
+
+        # 记录压缩完成的日志，包含压缩了多少轮、多少条旧摘要、摘要长度、输入长度等
+        logger.info(
+            "上下文压缩完成 session=%s：压掉 %s 轮 + %s 条旧摘要 → 摘要 %s 字"
+            "（压缩输入 %s 字，目标比例 %.2f）",
+            session_id,
+            len(older),
+            len(summaries),
+            len(stored),
+            before,
+            COMPRESSION_TARGET_RATIO,
+        )
+
+async def _run_compression(session_id: str) -> None:
+    """后台压缩任务的入口：兜住所有异常，异常不得外泄成未处理任务告警。"""
+    try:
+        await compress_history(session_id)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        logger.exception("后台压缩任务失败 session=%s", session_id)
+
+
+# 定义异步函数 check_compression，作为 LangGraph 工作流的一个节点
+# 节点五：本轮结束后判断上下文是否越阈值，越了就在后台启动压缩
+async def check_compression(state: ChatState) -> dict:
+    """param: state - 当前对话状态，包含本轮发送给模型的消息、session_id 等
+    做什么的: 本轮对话结束后，估算上下文长度是否超过阈值，若超过则在后台异步启动压缩任务，不阻塞本轮响应
+    大致流程与解释:
+      1. 计算本轮实际送给模型的内容（dialogue + tool_ctx）的总字符数
+      2. 与阈值（CONTEXT_MAX_CHARS * COMPRESSION_THRESHOLD）比较，未超则直接返回空字典
+      3. 取出 session_id，若无则记录警告并跳过压缩
+      4. 使用 asyncio.create_task 在后台启动压缩协程 _run_compression
+      5. 将任务加入全局集合 _COMPRESS_TASKS，防止被垃圾回收，并注册完成回调在结束时移除
+      6. 记录日志后立即返回空字典（不等待压缩完成）
+    为什么这么设计:
+      - 阈值判断很便宜，未越线时一次 LLM 都不调用
+      - 压缩后台跑，本轮不等它，用户照常收到 done（/chat 与 /chat/stream 共用本节点）
+      - 放在节点里而不是端点里，因为 /chat 非流式路径没有 done 事件可挂
+      - 必须声明为 async def：同步节点可能被 LangGraph 丢进线程池，那里没有运行中的事件循环，create_task 会失败
+    return: dict，本节点不修改状态，始终返回空字典 {}"""
+
+    # 调用 _context_chars 估算当前状态中本轮实际送给模型的内容总字符数
+    chars = _context_chars(state)
+    # _context_chars 返回: int，字符总数
+
+    # 计算压缩触发的阈值：上下文最大字符数乘以压缩阈值比例
+    limit = CONTEXT_MAX_CHARS * COMPRESSION_THRESHOLD
+
+    # 如果当前字符数小于阈值，说明不需要压缩，直接返回空字典
+    if chars < limit:
+        return {}
+
+    # 从状态中取出 session_id，并用 _str 确保转为字符串（可能是 None 或其它类型）
+    session_id = _str(state.get("session_id"))
+    # _str 返回: str，空字符串表示缺失
+
+    # 如果没有 session_id，记录警告日志并跳过压缩（无法定位到具体会话）
+    if not session_id:
+        logger.warning("上下文越阈值但无 session_id，跳过压缩（%s 字）", chars)
+        return {}
+
+    # 使用 asyncio.create_task 在后台启动压缩协程，传入 session_id
+    # 这里不 await，表示本轮不等待压缩完成
+    task = asyncio.create_task(_run_compression(session_id))
+    # asyncio.create_task 返回: Task 对象
+
+    # 将任务加入全局集合 _COMPRESS_TASKS，防止任务被垃圾回收（否则可能中途消失）
+    _COMPRESS_TASKS.add(task)
+
+    # 为任务添加完成回调：任务结束时从 _COMPRESS_TASKS 中移除，避免集合无限增长
+    task.add_done_callback(_COMPRESS_TASKS.discard)
+
+    # 记录信息日志，说明上下文已越线并已在后台启动压缩
+    logger.info(
+        "上下文 %s 字（阈值 %s 字）已越线，后台启动压缩 session=%s", chars, limit, session_id
+    )
+
+    # 返回空字典，表示本节点不修改工作流状态
     return {}
+
+
+# 明确不绑定给模型的 MCP 工具（黑名单，不是白名单）。分两类，都是**写/删**类能力：
+#
+#   1. upload_file —— 任意路径的写入原语，必须摘掉。它的 filename 参数不做任何清洗，
+#      落点是 temp_dir / f"{uuid}_{filename}"；"uuid_" 前缀挡得住绝对路径，**挡不住 ..**
+#      实测 '../../../..' 系列会真的写到 temp_dir 之外（AppData\Local 等）。也就是说
+#      光靠它就能绕过 WRITE_OUTPUT_DIR 沙箱写出任意内容（base64 可编任意字节），
+#      把上一轮那套「AI 只能写一个目录」的保证变成空话。
+#   2. delete_uploaded_file —— 不可逆的数据丢失，宠物没有任何「替用户删文件」的正当场景。
+#
+# read_uploaded_file / list_uploaded_files 跟着一起摘：它们只读 uploaded_files 这个
+# 进程内字典，而该字典唯一的写入口就是 upload_file，摘掉它俩就是死工具，留着只会诱使
+# 模型白烧一轮。至此模型对文件系统只剩**只读**能力（read_file_preview/read_file_full/
+# get_file_info/search_documents/analyze_file_content），唯一的写入通道是沙箱内的
+# write_file——与「读取开放、写入受限」的整体口径一致。
+#
+# 用黑名单而非白名单：白名单要让这里跟着 server.py 每加一个工具改一遍。代价是 server.py
+# 将来新增的写/删类工具会被默认放行，所以**新增工具时要回头看这里**。
+# 只在主进程这一层过滤，server.py 保持原样——子进程仍提供这些工具，只是模型看不见。
+MCP_DENIED_TOOLS = frozenset(
+    {
+        "upload_file",
+        "read_uploaded_file",
+        "list_uploaded_files",
+        "delete_uploaded_file",
+    }
+)
 
 
 async def _load_mcp_tools() -> list:
@@ -384,8 +1497,85 @@ async def _load_mcp_tools() -> list:
         }
     )
     tools = await client.get_tools()
+
+    # 把原始 MCP read_file 摘出、注入主进程 read_file @tool 作内部解码器，
+    # 并从绑定列表剔除：同名工具会与主进程 read_file 冲突，且它直返全文，
+    # 需经 tools_node 摘要截断后才适合喂给模型（见 tools_node 拆分逻辑）。
+    raw = next((t for t in tools if t.name == "read_file"), None)
+    if raw is not None:
+        set_mcp_read_file_tool(raw)
+    else:
+        logger.warning("MCP 服务器未提供 read_file 工具，主进程 read_file 将不可用")
+    tools = [t for t in tools if t.name != "read_file"]
+
+    # 剔除不该给模型的能力（见 MCP_DENIED_TOOLS）。命中的工具在此彻底消失：
+    # 既不绑定给模型，也不做隐藏后端——它是「不给」，不是「换个方式给」。
+    denied = sorted(t.name for t in tools if t.name in MCP_DENIED_TOOLS)
+    if denied:
+        tools = [t for t in tools if t.name not in MCP_DENIED_TOOLS]
+        logger.info("已屏蔽 MCP 工具（不绑定给模型）：%s", denied)
+
     logger.info("MCP 文件读取工具已加载：%s", [t.name for t in tools])
     return tools
+
+
+async def _load_write_tools() -> bool:
+    """连接 markdown-writer MCP 服务器，把 write 摘成隐藏写入器注入主进程。
+
+    return: bool —— 注入成功 True，未就绪 False（调用方据此决定是否绑定 write_file）
+
+    与 _load_mcp_tools 有两处**有意为之**的差异（不是疏漏）：
+      1. 只摘 write，其余 verify / json_read / json_write / json_query 全部丢弃
+         ——本需求只给 AI「写文件」这一项能力。
+      2. 连接失败只记警告并返回 False，**不**让启动失败。file-reader 是核心能力，缺了必须
+         启动报错；写文件是可选增量能力，缺了不影响其它任何功能，而全新克隆的仓库本来就没有
+         bin/（已被 .gitignore 排除），硬失败会让整个应用起不来。想显式关掉就设
+         MCP_MARKDOWN_WRITER_ENABLED=0，而不是靠崩溃来表达。
+
+    单独用一个 client（而不是塞进 _load_mcp_tools 的 connections）有两个原因：
+      - MultiServerMCPClient.get_tools() 内部是 asyncio.gather(...) 且没有
+        return_exceptions=True，一个 server 起不来会把另一个的工具一起丢掉；
+      - handle_tool_errors=False 只能按 client 设，这样 Go 侧的 isError 会抛异常、
+        被 _write_via_mcp 收敛成错误串，不必去嗅探 Go 的成功文案。
+
+    另注：不要给 client 传 tool_name_prefix=True——那会让下面按 t.name 摘工具失效
+    （现有 _load_mcp_tools 摘 read_file 同理）。
+    """
+    project_root = Path(__file__).resolve().parent.parent
+    try:
+        client = MultiServerMCPClient(
+            {
+                "markdown-writer": {
+                    "command": MARKDOWN_WRITER_BIN,
+                    "args": [],
+                    "cwd": str(project_root),
+                    "transport": "stdio",
+                    # 不传 env：与 env={} 等价，都是 MCP SDK 的那份默认子集环境；
+                    # Go 是静态二进制，不需要额外变量。stderr 由 SDK 继承父进程，
+                    # 所以它打的 JSON 日志会直接出现在 uvicorn 控制台（顺带成了写入审计）。
+                }
+            },
+            handle_tool_errors=False,
+        )
+        tools = await client.get_tools()
+    except Exception:
+        logger.warning(
+            "markdown-writer MCP 未就绪，本次不提供写文件能力。"
+            "请先构建：go build -o %s ./cmd/markdown-writer-mcp（源码在 vendor/markdown-writer-mcp）；"
+            "或设 MCP_MARKDOWN_WRITER_ENABLED=0 显式关闭。",
+            MARKDOWN_WRITER_BIN,
+            exc_info=True,
+        )
+        return False
+
+    raw = next((t for t in tools if t.name == "write"), None)
+    if raw is None:
+        logger.warning("markdown-writer MCP 未提供 write 工具，跳过写文件能力")
+        return False
+
+    set_mcp_write_file_tool(raw)
+    logger.info("MCP 写文件工具已加载：%s", WRITE_FILE_TOOL_NAME)
+    return True
 
 
 async def build_workflow():
@@ -393,15 +1583,35 @@ async def build_workflow():
 
     在此连接 MCP 文件服务器，把 retrieve_memory 与 MCP 工具合并成统一的绑定模型
     （_llm_with_tools）与工具节点（_tool_node），供各节点复用。
-    按需求约定：MCP 连接失败会直接把异常抛出，令应用启动失败，不静默降级。
+
+    失败策略**按能力分两种**（有意为之，不是不一致）：
+      - file-reader：按需求约定，连接失败直接把异常抛出，令应用启动失败，不静默降级。
+        读路径坏掉会让一个已宣传的核心功能静默失效，硬失败是对的。
+      - markdown-writer：可选增量能力，失败只记警告并跳过绑定 write_file（见 _load_write_tools）。
+        写路径坏掉只是少一个附加工具，硬失败会让任何没跑过 go build 的机器都起不来。
     """
     global _tool_node, _llm_with_tools
 
     tools = [retrieve_memory]
     if MCP_FILE_READER_ENABLED:
         tools += await _load_mcp_tools()  # 失败即抛出，启动报错
+        # 读文件工具是两步式的，解码都走隐藏的 MCP 工具，且都不入库：
+        #   read_file_preview → 开头预览（廉价探针，判断该文件是否相关）
+        #   read_file_full    → 完整正文，原样整段注入上下文（模型据此直接引用细节）
+        # 旧的 read_file（500 字摘要 + 向量化索引）与 search_file_content（片段检索）
+        # 代码完整保留在 file_tools.py，仅不加入绑定列表；回切把它们加回 tools 即可
+        # （tools_node 里 name == "read_file" 的摘要/索引分支一直保留可用）。
+        tools += [read_file_preview, read_file_full]
     else:
         logger.info("MCP 文件读取已关闭（MCP_FILE_READER_ENABLED=0），仅保留检索工具")
+
+    if MCP_MARKDOWN_WRITER_ENABLED:
+        # 只有隐藏写入器注入成功才绑定 write_file：绑定一个必然报错的工具会白烧一轮
+        # 工具调用，还容易被模型当成「已经写好了」。
+        if await _load_write_tools():
+            tools += [write_file]
+    else:
+        logger.info("MCP 写文件已关闭（MCP_MARKDOWN_WRITER_ENABLED=0）")
 
     _tool_node = ToolNode(tools)
     _llm_with_tools = llm.bind_tools(tools)
@@ -412,6 +1622,7 @@ async def build_workflow():
     graph.add_node("think_node", think_node)
     graph.add_node("tools_node", tools_node)
     graph.add_node("store_context", store_context)
+    graph.add_node("check_compression", check_compression)
 
     graph.set_entry_point("prepare_context")
     graph.add_edge("prepare_context", "think_node")
@@ -421,6 +1632,9 @@ async def build_workflow():
         {"tools": "tools_node", "store": "store_context"},
     )
     graph.add_edge("tools_node", "think_node")  # 工具结果回喂后继续原生思考（到 MAX 自动作答）
-    graph.add_edge("store_context", END)
+    # 落库后过一道压缩判定再收尾：越阈值则扇出后台压缩任务并立即结束本轮（不等它跑完），
+    # 未越阈值时该节点秒过、不调 LLM。必须排在 store_context 之后——压缩要能看到本轮。
+    graph.add_edge("store_context", "check_compression")
+    graph.add_edge("check_compression", END)
 
     return graph.compile()

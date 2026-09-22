@@ -4,10 +4,11 @@
 并提供 store_conversation / fetch_history 两个数据访问函数。
 """
 
+import hashlib
 from datetime import datetime, timedelta
 
-from sqlalchemy import JSON, BigInteger, Column, DateTime, Integer, String, Text, create_engine, inspect, text
-from sqlalchemy.dialects.mysql import LONGTEXT, TINYINT
+from sqlalchemy import JSON, BigInteger, Column, DateTime, Float, Integer, String, Text, create_engine, inspect, text, tuple_
+from sqlalchemy.dialects.mysql import LONGTEXT, MEDIUMTEXT, TINYINT
 from sqlalchemy.orm import declarative_base, sessionmaker
 from sqlalchemy.sql import func
 
@@ -26,6 +27,9 @@ SessionLocal = sessionmaker(bind=engine, autocommit=False, autoflush=False)
 
 Base = declarative_base()
 
+# 侧边栏会话标题取该会话首轮用户输入的前 N 个字符（超出加省略号）。
+SESSION_TITLE_MAX_CHARS = 30
+
 
 class ConversationHistory(Base):
     """对话历史表 conversation_history。"""
@@ -34,11 +38,48 @@ class ConversationHistory(Base):
 
     id = Column(BigInteger, primary_key=True, autoincrement=True)
     is_active = Column(TINYINT, nullable=False, default=1, comment="是否使用（1=使用，0=废除）")
+    # 会话维度：同一会话的历史才进同一份 LLM 上下文（见 fetch_history_rows）。
+    # NULL 表示不归属任何会话（多会话上线前的历史数据），静默隔离、不回填。
+    session_id = Column(
+        String(64), nullable=True, index=True,
+        comment="会话 ID（NULL=老数据，不归属任何会话）",
+    )
     user_message = Column(Text, comment="用户输入")
     assistant_message = Column(Text, comment="AI 回复（最终答案）")
     # 该轮有序过程记录（思考/工具调用/工具结果），供前端刷新还原 + 跨轮工具结果回带；
     # assistant_message 仍只存最终答案，思考与工具只进此列。
     process_trace = Column(JSON, nullable=True, comment="本轮过程记录（JSON 数组，见 workflow.trace）")
+    # 以下三列是 process_trace 的「喂回上下文」规范化投影：process_trace 服务前端展示，
+    # 这三列服务 prepare_context 重建跨轮上下文（见 workflow._history_* 系列）。
+    # 两处同时写，前端旧字段零改动。
+    think_content = Column(
+        Text().with_variant(MEDIUMTEXT, "mysql"), nullable=True,
+        comment="本轮 think 节点深度思考全文（多轮 reasoning 拼接）",
+    )
+    tool_output = Column(
+        Text().with_variant(MEDIUMTEXT, "mysql"), nullable=True,
+        comment="本轮工具调用（名称+参数）与返回结果文本",
+    )
+    # 文件地址列表 [{"path": 规范化绝对路径, "name": 文件名}]；重建上下文时按路径重新读盘，
+    # 读不到再回退到本行 process_trace 里同路径的 full_text（见 _load_history_file_text）。
+    file_refs = Column(JSON, nullable=True, comment="本轮读取到的文件地址（JSON 数组）")
+    # 上下文压缩标记（见 workflow.compress_history）。两个布尔位组合出四种状态：
+    #   (0,0) 正常轮次        → 参与组装
+    #   (1,0) 已被压掉        → 不参与组装，但历史仍在、前端可见
+    #   (0,1) 活跃摘要        → 参与组装（每会话至多 1 条）
+    #   (1,1) 旧摘要          → 已并入新摘要，不参与组装
+    # 组装条件 = is_active==1 AND is_compressed==0 —— 只看 is_compressed，
+    # 于是「每会话只有 1 条活跃摘要」是结构性不变量，无需额外维护。
+    # 注意 is_active 不参与压缩（它回归「启用/废弃」语义），压缩不再把行标记为 0，
+    # 否则前端 /history 与 /sessions 会整段丢失已压缩的历史。
+    is_compressed = Column(
+        TINYINT, nullable=False, default=0,
+        comment="是否已被并入摘要（1=已压缩，不参与上下文组装）",
+    )
+    is_summary = Column(
+        TINYINT, nullable=False, default=0,
+        comment="本行是否为压缩摘要（1=摘要，user_message 留空）",
+    )
     created_at = Column(DateTime, nullable=False, server_default=func.now(), comment="入库时间")
     updated_at = Column(DateTime, nullable=False, server_default=func.now(), onupdate=func.now(), comment="更新时间")
 
@@ -66,6 +107,35 @@ class LongTermMemory(Base):
     updated_at = Column(DateTime, nullable=False, server_default=func.now(), onupdate=func.now(), comment="修改时间")
 
 
+class FileIndex(Base):
+    """已读取文件索引表 file_index：向量化内容的原文溯源 + 变更检测。
+
+    每份被 read_file 读过的文件在此留一行，路径唯一（由 path_hash=sha256(规范化路径) 保证）。
+    file_uid 是文件指纹 sha256("{file_path}:{file_size}:{file_mtime}")：重读时指纹相同 → 只刷新
+    last_read_at（不重复向量化）；指纹变化（内容/大小/时间戳改变）→ 调用方先按
+    file_path 物理清除旧 Chroma 块再重索引。chroma_ids(JSON) 记录该文件全部块。
+    """
+
+    __tablename__ = "file_index"
+
+    id = Column(BigInteger, primary_key=True, autoincrement=True)
+    # file_path 最长 1024 字符，直接在其上建 UNIQUE 会超 MySQL utf8mb4 3072 字节键长上限
+    # （1024×4=4096 > 3072，报 1071 Specified key was too long），故唯一键改用路径 sha256 指纹。
+    path_hash = Column(String(64), nullable=False, unique=True, comment="sha256(规范化路径) 唯一去重键")
+    file_path = Column(String(1024), nullable=False, comment="规范化绝对路径")
+    file_name = Column(String(512), nullable=False, comment="文件名")
+    file_size = Column(BigInteger, nullable=False, default=0, comment="文件字节数")
+    file_mtime = Column(Float, nullable=False, default=0, comment="修改时间戳（秒）")
+    file_uid = Column(String(64), nullable=False, comment="sha256(path:size:mtime) 变更指纹")
+    content_hash = Column(String(64), nullable=True, comment="提取全文归一化哈希（预留）")
+    chunk_count = Column(Integer, nullable=False, default=0, comment="该文件分出的语义块数")
+    chroma_ids = Column(JSON, nullable=False, default=list, comment="该文件在 Chroma 中的全部块 id")
+    is_active = Column(TINYINT, nullable=False, default=1, comment="是否使用（1=使用中，0=已废除）")
+    created_at = Column(DateTime, nullable=False, server_default=func.now(), comment="建行时间")
+    updated_at = Column(DateTime, nullable=False, server_default=func.now(), onupdate=func.now(), comment="更新时间")
+    last_read_at = Column(DateTime, nullable=True, comment="最近一次读取/索引时间")
+
+
 def _ensure_process_trace_column() -> None:
     """给已存在的 conversation_history 表补 process_trace 列（幂等）。
 
@@ -87,27 +157,202 @@ def _ensure_process_trace_column() -> None:
         )
 
 
+def _ensure_session_id_column() -> None:
+    """给已存在的 conversation_history 表补 session_id 列与索引（幂等）。
+
+    与 _ensure_process_trace_column 同一套路：create_all 只建新表、从不改已有表
+    结构，所以补列/补索引都要走显式 DDL，先 inspect 查缺再执行。
+    老行该列保持 NULL → 不归属任何会话（多会话上线前的历史不参与检索）。
+    索引名用 SQLAlchemy 的默认命名 ix_<表>_<列>，与新建库时 create_all 生成的
+    那份保持一致，避免两条路径产生两个名字的重复索引。
+    """
+    if "conversation_history" not in inspect(engine).get_table_names():
+        return  # 新库：create_all 已带该列与索引
+
+    inspector = inspect(engine)
+    col_names = {c["name"] for c in inspector.get_columns("conversation_history")}
+    index_names = {i["name"] for i in inspector.get_indexes("conversation_history")}
+
+    with engine.begin() as conn:
+        if "session_id" not in col_names:
+            conn.execute(
+                text(
+                    "ALTER TABLE conversation_history "
+                    "ADD COLUMN session_id VARCHAR(64) NULL "
+                    "COMMENT '会话 ID（NULL=老数据，不归属任何会话）'"
+                )
+            )
+        # 列与索引分开判断：半途失败/手工补过列的库也能被这里补齐索引
+        if "ix_conversation_history_session_id" not in index_names:
+            conn.execute(
+                text(
+                    "CREATE INDEX ix_conversation_history_session_id "
+                    "ON conversation_history (session_id)"
+                )
+            )
+
+
+# conversation_history 的增量列（列名 → ALTER 片段）。新增列时往这里加一条即可。
+# 顺序无要求：每个都是独立的 ADD COLUMN，缺哪个补哪个。
+_CONVERSATION_HISTORY_COLUMNS: tuple[tuple[str, str], ...] = (
+    (
+        "think_content",
+        "ADD COLUMN think_content MEDIUMTEXT NULL "
+        "COMMENT '本轮 think 节点深度思考全文（多轮拼接）'",
+    ),
+    (
+        "tool_output",
+        "ADD COLUMN tool_output MEDIUMTEXT NULL "
+        "COMMENT '本轮工具调用（名称+参数）与返回结果文本'",
+    ),
+    (
+        "file_refs",
+        "ADD COLUMN file_refs JSON NULL COMMENT '本轮读取到的文件地址（JSON 数组）'",
+    ),
+    (
+        "is_compressed",
+        "ADD COLUMN is_compressed TINYINT NOT NULL DEFAULT 0 "
+        "COMMENT '是否已被并入摘要（1=已压缩，不参与上下文组装）'",
+    ),
+    (
+        "is_summary",
+        "ADD COLUMN is_summary TINYINT NOT NULL DEFAULT 0 "
+        "COMMENT '本行是否为压缩摘要（1=摘要，user_message 留空）'",
+    ),
+)
+
+
+def _ensure_conversation_history_columns() -> None:
+    """给已存在的 conversation_history 表补齐 _CONVERSATION_HISTORY_COLUMNS（幂等）。
+
+    与 _ensure_process_trace_column / _ensure_session_id_column 同一套路：create_all
+    只建新表、从不改已有表结构，故补列走显式 ALTER，先 inspect 查缺再执行。
+    各列共用一次 inspect 与一次事务，省掉逐列重复探测。
+    补充列（think_content 等）老行保持 NULL / 默认值 → prepare_context 退回只带
+    assistant_message（向后兼容）；is_compressed / is_summary 老行填 0，即「正常轮次」。
+    """
+    if "conversation_history" not in inspect(engine).get_table_names():
+        return  # 新库：create_all 已带这些列
+
+    col_names = {c["name"] for c in inspect(engine).get_columns("conversation_history")}
+    missing = [(n, ddl) for n, ddl in _CONVERSATION_HISTORY_COLUMNS if n not in col_names]
+    if not missing:
+        return
+    with engine.begin() as conn:
+        for _name, ddl in missing:
+            conn.execute(text(f"ALTER TABLE conversation_history {ddl}"))
+
+
 def init_db() -> None:
     """建表（幂等）+ 已存在表的增量迁移。应用启动时调用一次。"""
     Base.metadata.create_all(bind=engine)
     _ensure_process_trace_column()
+    _ensure_session_id_column()
+    _ensure_conversation_history_columns()
 
 
-def store_conversation(user_msg: str, assistant_msg: str, process_trace: list | None = None) -> None:
+def store_conversation(
+    user_msg: str,
+    assistant_msg: str,
+    process_trace: list | None = None,
+    session_id: str | None = None,
+    think_content: str | None = None,
+    tool_output: str | None = None,
+    file_refs: list | None = None,
+) -> int | None:
     """将一轮对话（用户输入 + AI 最终回复 + 可选过程记录）写入数据库。
 
     process_trace 为 workflow 的 trace 列表（有序过程事件），由 JSON 列序列化；
     为 None（老调用方 / 无过程）时存 NULL。
+    session_id 标识本轮属于哪个会话；为 None 时存 NULL（不归属任何会话）。
+    think_content / tool_output / file_refs 是 process_trace 的规范化投影，供
+    prepare_context 重建跨轮上下文；无内容时存 NULL（空串也归为 NULL）。
+
+    return: 新行的自增主键 id。前端要拿它做「修改 / 重新生成」的定位锚点
+            （回退时按 id 判定该轮及其之后，见 rewind_session），故 workfow 会把它
+            经 done 事件回传给前端。
     """
     with SessionLocal() as session:
-        session.add(
-            ConversationHistory(
-                user_message=user_msg,
-                assistant_message=assistant_msg,
-                process_trace=process_trace,
+        row = ConversationHistory(
+            user_message=user_msg,
+            assistant_message=assistant_msg,
+            process_trace=process_trace,
+            session_id=session_id,
+            think_content=think_content or None,
+            tool_output=tool_output or None,
+            file_refs=file_refs or None,
+        )
+        session.add(row)
+        session.commit()
+        return row.id
+
+
+def rewind_session(session_id: str, row_id: int) -> dict:
+    """回退：把该会话里「这一轮及其之后」的轮次置 is_active=0。
+
+    服务「修改」与「重新生成」两个动作（见 main.chat_edit / chat_edit_stream）：两者都
+    先把当前轮及之后的历史作废，再用新的用户输入重新跑一遍工作流。置 0 之后这些行
+    同时从上下文组装（fetch_context_rows）、/history 与侧边栏计数里消失——即「重来」。
+    行本身不物理删除：留着可审计，也让误操作还有回旋余地。
+
+    排序键用 (created_at, id) 元组而不是单纯比时间：同一秒内只有 id 能确定先后，
+    与 fetch_context_rows / list_sessions 的排序口径一致；只比 created_at 会漏掉或误伤
+    同一秒内的兄弟行。MySQL 支持行值比较，SQLAlchemy 的 tuple_ 会生成 (a,b) >= (x,y)。
+
+    **摘要行也在回退范围内**（曾按 is_summary == 0 排除，那是错的）：摘要覆盖的轮次若被
+    作废，摘要本身就必须一起走——否则 fetch_context_rows 照样把它喂给模型，模型于是继续
+    引用一段用户刚删掉的对话，而这个渗漏在 /history 里完全看不见（摘要行不在那里展示）。
+    当初担心「连回退点**之前**的记忆一起丢」是多余的：那些原文行 is_active 仍为 1、照常
+    进上下文，只是从压缩版退回原文版（代价是上下文变长，越阈值自然会重新压缩一次）。
+
+    而且 (created_at, id) >= 锚点 这个判据本身就已经分好了两种情况：摘要在它所覆盖的轮次
+    **之后**才写入，所以锚点落在覆盖区间内 → 摘要的 created_at 更大 → 一并作废；
+    锚点在摘要之后 → 摘要的 created_at 更小 → 不受影响。
+
+    return: {"rewound": 实际作废的行数, "row_id": 锚点 id}
+    raise: ValueError —— 锚点行不存在，或不属于该会话（跨会话回退必须挡住）
+    """
+    with SessionLocal() as session:
+        target = (
+            session.query(ConversationHistory)
+            .filter(
+                ConversationHistory.id == row_id,
+                ConversationHistory.session_id == session_id,
             )
+            .first()
+        )
+        if target is None:
+            raise ValueError(f"轮次不存在或不属于该会话：id={row_id}")
+
+        affected = (
+            session.query(ConversationHistory)
+            .filter(
+                ConversationHistory.session_id == session_id,
+                # 刻意不过滤 is_summary：摘要覆盖的轮次被作废时它必须一起走，理由见 docstring
+                ConversationHistory.is_active == 1,
+                tuple_(
+                    ConversationHistory.created_at, ConversationHistory.id
+                ) >= (target.created_at, target.id),
+            )
+            .update({ConversationHistory.is_active: 0}, synchronize_session=False)
         )
         session.commit()
+
+    return {"rewound": int(affected or 0), "row_id": row_id}
+
+
+def fetch_turn_user_message(session_id: str, row_id: int) -> str | None:
+    """取某一轮的用户输入原文（「重新生成」用它重跑工作流，不必信前端回传的内容）。"""
+    with SessionLocal() as session:
+        row = (
+            session.query(ConversationHistory.user_message)
+            .filter(
+                ConversationHistory.id == row_id,
+                ConversationHistory.session_id == session_id,
+            )
+            .first()
+        )
+    return row[0] if row is not None else None
 
 
 def fetch_history(limit: int = 20) -> list:
@@ -140,22 +385,32 @@ def fetch_history(limit: int = 20) -> list:
     return messages
 
 
-def fetch_history_rows(limit: int = 20) -> list:
+def fetch_history_rows(limit: int = 20, session_id: str | None = None) -> list:
     """检索 is_active=1 的最近 limit 轮，返回结构化行（含过程记录），旧 → 新正序。
 
-    返回每轮一个 dict（process_trace 为 JSON 数组或 None）：
-        [
-            {"user_message": "...", "assistant_message": "...",
-             "process_trace": [{...}, ...] | None, "created_at": datetime, "id": int},
-            ...
-        ]
-    供 /history 还原展示，以及 prepare_context 组跨轮对话（需按轮回带工具结果）。
+    session_id 是会话一致性约束：给了就只取该会话的行，会话之间互不可见；
+    为 None 时只取不归属任何会话的行（session_id IS NULL，即多会话上线前的历史）。
+    注意这里没有「传 None 取全部」的语义——工作流侧 session_id 恒非空。
+
+    返回每轮一个 dict（结构见 _row_to_dict）。**不过滤 is_compressed**——已压缩的轮次
+    照常返回，这样 /history 才能把完整历史交给前端（压缩对用户不可见）。
+
+    **is_summary 行在 SQL 层就排除**，而不是取回来再由调用方跳过：摘要行不是一轮对话，
+    若参与 limit 计数，压缩次数一多，limit=30 会越取越少真实轮次。它本身也只喂模型，
+    /history 从不展示。返回 dict 里仍带 is_summary 键（此时恒为 0），保持行结构稳定。
+    供 /history 还原展示；跨轮上下文组装请改用 fetch_context_rows（它按压缩状态过滤）。
     """
     with SessionLocal() as session:
+        query = session.query(ConversationHistory).filter(
+            ConversationHistory.is_active == 1,
+            ConversationHistory.is_summary == 0,
+        )
+        if session_id is None:
+            query = query.filter(ConversationHistory.session_id.is_(None))
+        else:
+            query = query.filter(ConversationHistory.session_id == session_id)
         rows = (
-            session.query(ConversationHistory)
-            .filter(ConversationHistory.is_active == 1)
-            .order_by(
+            query.order_by(
                 ConversationHistory.created_at.desc(),
                 ConversationHistory.id.desc(),  # 同秒内以 id 兜底，保证顺序稳定
             )
@@ -168,10 +423,152 @@ def fetch_history_rows(limit: int = 20) -> list:
             "user_message": row.user_message,
             "assistant_message": row.assistant_message,
             "process_trace": row.process_trace,   # JSON 列：SQLAlchemy 反序列化为 list/None
+            "think_content": row.think_content,
+            "tool_output": row.tool_output,
+            "file_refs": row.file_refs,           # JSON 列：同上
+            "is_compressed": int(row.is_compressed or 0),
+            "is_summary": int(row.is_summary or 0),
             "created_at": row.created_at,
         }
         for row in reversed(rows)
     ]
+
+
+def fetch_context_rows(session_id: str) -> list:
+    """取某个会话**参与上下文组装**的全部行，摘要在前、其余按时间正序。
+
+    组装条件 = is_active==1 AND is_compressed==0（见 ConversationHistory 的列注释）：
+    正常轮次与「唯一那条活跃摘要」都满足，被压掉的轮次和旧摘要都落到集合外。
+
+    **不传 limit**：压缩机制保证活跃行数有界（1 条摘要 + RECENT_ROUNDS_KEEP 轮），
+    未触发压缩时行数本身也不大。原先的「最近 20 轮」截断已由压缩取代。
+
+    排序 is_summary DESC 是刻意的：摘要行的 created_at 晚于它概括的那些轮次，单纯按时间
+    排会把它塞到历史中间。先按 is_summary 降序把摘要顶到最前，再按时间正序铺开其余轮次。
+    """
+    with SessionLocal() as session:
+        rows = (
+            session.query(ConversationHistory)
+            .filter(
+                ConversationHistory.session_id == session_id,
+                ConversationHistory.is_active == 1,
+                ConversationHistory.is_compressed == 0,
+            )
+            .order_by(
+                ConversationHistory.is_summary.desc(),
+                ConversationHistory.created_at.asc(),
+                ConversationHistory.id.asc(),
+            )
+            .all()
+        )
+    return [
+        {
+            "id": row.id,
+            "user_message": row.user_message,
+            "assistant_message": row.assistant_message,
+            "process_trace": row.process_trace,
+            "think_content": row.think_content,
+            "tool_output": row.tool_output,
+            "file_refs": row.file_refs,
+            "is_compressed": int(row.is_compressed or 0),
+            "is_summary": int(row.is_summary or 0),
+            "created_at": row.created_at,
+        }
+        for row in rows
+    ]
+
+
+def store_compaction(
+    session_id: str, summary_text: str, compressed_ids: list[int]
+) -> None:
+    """一次压缩落库：写入新摘要行 + 把被并入的行标记为已压缩（**单事务**）。
+
+    两步必须同事务：否则中途失败会留下「新摘要已存在但旧行没标记」的状态，
+    下一轮两张内容会同时进上下文，摘要与原文重复。
+
+    只写 is_compressed，**不动 is_active**——被压掉的历史仍要能被 /history 与
+    /sessions 读到，前端不该因为压缩而丢掉一段对话。
+    """
+    with SessionLocal() as session:
+        session.add(
+            ConversationHistory(
+                session_id=session_id,
+                user_message=None,          # 摘要行没有对应用户输入
+                assistant_message=summary_text,
+                is_compressed=0,            # 活跃摘要：参与组装
+                is_summary=1,
+            )
+        )
+        if compressed_ids:
+            session.query(ConversationHistory).filter(
+                ConversationHistory.id.in_(compressed_ids)
+            ).update(
+                {ConversationHistory.is_compressed: 1},
+                synchronize_session=False,
+            )
+        session.commit()
+
+
+def list_sessions() -> list:
+    """列出所有会话（session_id 非空的 is_active=1 行），按最近活跃倒序。
+
+    会话没有独立表，直接从 conversation_history 聚合：一个 session_id 一条。
+    供前端侧边栏渲染。返回：
+        [
+            {"session_id": "...", "title": "...",
+             "updated_at": "..." | None, "turn_count": int},
+            ...
+        ]
+    title 取该会话最早一轮的 user_message（截断 TITLE_MAX_CHARS，空则回退「新对话」）。
+    老数据（session_id IS NULL）不属于任何会话，因此不会出现在这里。
+    """
+    with SessionLocal() as session:
+        agg = (
+            session.query(
+                ConversationHistory.session_id.label("session_id"),
+                # 最早一轮的 id：id 自增，等价于该会话的首轮，用来取标题
+                func.min(ConversationHistory.id).label("first_id"),
+                func.max(ConversationHistory.created_at).label("updated_at"),
+                func.count().label("turn_count"),
+            )
+            .filter(
+                ConversationHistory.is_active == 1,
+                ConversationHistory.session_id.isnot(None),
+                # 排除摘要行：它不是一轮对话，不该计入 turn_count。
+                # 压缩不改 is_active，所以被压掉的轮次仍计入（它们确实是发生过的一轮），
+                # min(id) 也仍指向最初的提问 → 标题不会因压缩而漂移。
+                ConversationHistory.is_summary == 0,
+            )
+            .group_by(ConversationHistory.session_id)
+            .order_by(func.max(ConversationHistory.created_at).desc())
+            .all()
+        )
+        if not agg:
+            return []
+        # 一次查出所有首轮的用户输入，避免按会话逐个查询（N+1）
+        title_rows = (
+            session.query(ConversationHistory.id, ConversationHistory.user_message)
+            .filter(ConversationHistory.id.in_([r.first_id for r in agg]))
+            .all()
+        )
+    titles = {row.id: (row.user_message or "").strip() for row in title_rows}
+
+    sessions = []
+    for row in agg:
+        title = titles.get(row.first_id) or "新对话"
+        if len(title) > SESSION_TITLE_MAX_CHARS:
+            title = title[:SESSION_TITLE_MAX_CHARS] + "…"
+        sessions.append(
+            {
+                "session_id": row.session_id,
+                "title": title,
+                "updated_at": row.updated_at.isoformat()
+                if row.updated_at is not None
+                else None,
+                "turn_count": row.turn_count,
+            }
+        )
+    return sessions
 
 
 # ── 长期记忆表 long_term_memory 的数据访问 ─────────────────────────────
@@ -283,3 +680,95 @@ def cleanup_long_term(days: int = 30) -> int:
             session.delete(row)
         session.commit()
         return len(rows)
+
+
+# ── 文件索引表 file_index 的数据访问 ─────────────────────────────
+
+
+def _path_hash(file_path: str) -> str:
+    """路径唯一键：sha256(规范化绝对路径) 的 hex 摘要。"""
+    return hashlib.sha256(file_path.encode("utf-8")).hexdigest()
+
+
+def get_file_index_by_path(file_path: str):
+    """按规范化路径取文件索引行（is_active=1），找不到返回 None。"""
+    phash = _path_hash(file_path)
+    with SessionLocal() as session:
+        return (
+            session.query(FileIndex)
+            .filter(FileIndex.path_hash == phash, FileIndex.is_active == 1)
+            .first()
+        )
+
+
+def upsert_file_index(
+    file_path: str,
+    file_name: str,
+    file_size: int,
+    file_mtime: float,
+    file_uid: str,
+    chunk_count: int = 0,
+    chroma_ids: list | None = None,
+    content_hash: str | None = None,
+) -> None:
+    """存在则整行更新（含 last_read_at），否则插入。文件索引完成后调用。
+
+    路径唯一由 path_hash=sha256(file_path) 保证，直接按哈希 upsert：
+    指纹不变时调用方也会借此刷新 last_read_at。
+    """
+    now = datetime.now()
+    phash = _path_hash(file_path)
+    with SessionLocal() as session:
+        row = (
+            session.query(FileIndex)
+            .filter(FileIndex.path_hash == phash)
+            .first()
+        )
+        if row is None:
+            session.add(
+                FileIndex(
+                    path_hash=phash,
+                    file_path=file_path,
+                    file_name=file_name,
+                    file_size=file_size,
+                    file_mtime=file_mtime,
+                    file_uid=file_uid,
+                    content_hash=content_hash,
+                    chunk_count=chunk_count,
+                    chroma_ids=chroma_ids or [],
+                    is_active=1,
+                    last_read_at=now,
+                )
+            )
+        else:
+            row.file_name = file_name
+            row.file_size = file_size
+            row.file_mtime = file_mtime
+            row.file_uid = file_uid
+            if content_hash is not None:
+                row.content_hash = content_hash
+            row.chunk_count = chunk_count
+            row.chroma_ids = chroma_ids or []
+            row.is_active = 1
+            row.last_read_at = now
+        session.commit()
+
+
+def cleanup_file_index(days: int = 30) -> list:
+    """物理删除「最近一次读取/索引」早于 days 天的 file_index 行。
+
+    返回被删行的 file_path 列表——调用方据此按 file_path 清除对应 Chroma 块，
+    保持 DB 与向量库一致。启动时调用（定时清理钩子）。
+    """
+    cutoff = datetime.now() - timedelta(days=days)
+    with SessionLocal() as session:
+        rows = (
+            session.query(FileIndex)
+            .filter(FileIndex.last_read_at < cutoff)
+            .all()
+        )
+        paths = [row.file_path for row in rows]
+        for row in rows:
+            session.delete(row)
+        session.commit()
+        return paths

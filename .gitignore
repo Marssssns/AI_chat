@@ -23,4 +23,11 @@ chroma_data/
 # ── 本地运行日志 / 调试脚本 / 接口测试脚手架 ──
 *.log
 _ex_tools_probe.py
+_native_context_probe.py
 test_main.http
+
+# ── MCP 写文件：编译产物与 AI 写入目录 ──
+# vendor/markdown-writer-mcp/ 是 Go 源码（入库，便于重建）；
+# 二进制是本机 go build 的产物，不入库，缺失时只降级不报错（见 workflow._load_write_tools）。
+bin/
+ai_output/
