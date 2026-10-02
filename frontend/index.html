@@ -393,6 +393,34 @@
       font-size: 12.5px;
     }
 
+    /* ── 删除审批卡（delete_file 在工具里 interrupt，等用户点同意/不同意）──
+       沿用 .tool-card 的语汇（同样的圆角/字号），只用描边色和底色把它和普通工具卡区分开 */
+    .approval-card {
+      border: 1px solid var(--accent);
+      border-radius: 10px;
+      background: #FFF8EC;
+      font-size: 13px;
+      padding: 8px 10px 10px;
+      display: flex;
+      flex-direction: column;
+    }
+    .approval-card .approval-title { color: #B4552D; font-weight: 600; padding-bottom: 6px; }
+    .approval-card .approval-label { color: var(--text-muted); font-size: 11px; padding-top: 4px; }
+    /* 路径是最需要看清的一项：等宽 + 允许任意断行，长路径不会撑破气泡 */
+    .approval-card .approval-path {
+      font-family: ui-monospace, Consolas, "Courier New", monospace;
+      font-size: 12.5px;
+      word-break: break-all;
+      padding-top: 2px;
+    }
+    .approval-card .approval-reason { padding-top: 2px; }
+    .approval-card .approval-actions { padding-top: 10px; }
+    .approval-card .approval-deny { display: flex; flex-direction: column; gap: 8px; padding-top: 8px; }
+    .approval-card .approval-deny[hidden] { display: none; }
+    .approval-card .approval-note { color: var(--text-muted); font-size: 12px; padding-top: 6px; }
+    .approval-card .approval-note[hidden] { display: none; }
+    .approval-card button[disabled] { opacity: .55; cursor: default; }
+
     /* ── 最终答案（Markdown 渲染区）── */
     .answer.md { white-space: normal; }
     .answer.md * { white-space: normal; }
@@ -1269,9 +1297,14 @@
     // 是否有一轮流在跑。发送按钮要在这个状态里换语义（发送 → 暂停），
     // 所以它不能只由 inputEl.disabled 推导（生成期间输入框恰好是禁用的）。
     let streaming = false;
+    // 本轮停在删除审批上。此时 streaming 仍为 true（输入框要锁住，否则用户能把新消息
+    // 塞进同一条还在 interrupt 上的 thread），但已经没有任何流可停——按钮不能再装成
+    // 「暂停」，否则点了什么也不会发生。
+    let approvalPending = false;
 
     function setSending(sending) {
       streaming = sending;
+      if (!sending) approvalPending = false;   // 本轮收尾了，等待态一并解除
       inputEl.disabled = sending;
       renderSendButton();
       // 回答生成期间冻结侧边栏：切换会话会让本轮回答落进错误的会话日志，
@@ -1281,7 +1314,12 @@
 
     // 同一个按钮的两种语义：空/暂停。生成中永远可点（暂停是幂等的，点两下也无妨）。
     function renderSendButton() {
-      if (streaming) {
+      if (approvalPending) {
+        sendBtn.classList.remove("pause");
+        sendBtn.innerHTML = '<span class="pause-icon"></span>';
+        sendBtn.disabled = true;
+        sendBtn.title = "等你在对话里确认是否删除";
+      } else if (streaming) {
         sendBtn.classList.add("pause");
         sendBtn.innerHTML = '<span class="pause-icon"></span>';
         sendBtn.disabled = false;
@@ -1401,6 +1439,8 @@
         mdRaf: 0,
         finalized: false,
         paused: false,         // 用户点了暂停：本轮不落库，收尾时不计入本地历史
+        awaitingApproval: false,   // 本轮停在删除审批上：流已断但本轮**没结束**，不收尾
+        approvalResolved: false,   // 当前这张审批卡是否已答复（防连点；每渲染一张新卡即重置）
       };
 
       function ensureBubble() {
@@ -1640,19 +1680,143 @@
             followBottomIfNeeded();
             break;
           }
+          case "approval_required": {
+            // 后端在 delete_file 里 interrupt 了：本轮挂起等答复，收尾的 done 带
+            // awaiting_approval=true（不收尾本轮，见 handleDone）。
+            flushReasoning();
+            // 这一轮的工具卡是在同一个 tools_node 里推的，结果要等用户答复后重跑那一轮
+            // 才会回来。留着「运行中…」会骗人，先把它们改成等待态。
+            turn.pendingCards.forEach((el) => { el.textContent = "等待你确认…"; });
+            turn.pendingCards = [];
+            renderApprovalCard(d || {});
+            followBottomIfNeeded();
+            break;
+          }
         }
       };
+
+      // 统一的收尾回调（首轮与续跑共用）。awaiting_approval=true 表示这一轮停在等审批上、
+      // 并没有结束：不能收尾，否则按钮会挂出来、输入框解锁，用户接着打字就会撞上同一轮。
+      function handleDone(data) {
+        adoptServerSession(data && data.session_id);
+        if (data && data.awaiting_approval) return;
+        finalizeTurn(data);
+      }
+
+      // 删除审批卡：把 interrupt 的 payload（文件路径 + 删除理由）摆出来，给两个选项。
+      // 「不同意」不直接提交，而是先展开理由输入框（理由会转告给模型）。
+      function renderApprovalCard(d) {
+        ensureBubble();
+        turn.awaitingApproval = true;
+        // 同一轮里删多个文件时会连着弹好几张卡：submit 的防连点标志必须**按卡**重置，
+        // 否则第一张答过之后，后面每张卡点下去都静默无反应（approvalResolved 一直是 true）。
+        turn.approvalResolved = false;
+        approvalPending = true;
+        renderSendButton();
+
+        const card = document.createElement("div");
+        card.className = "approval-card";
+
+        const title = document.createElement("div");
+        title.className = "approval-title";
+        title.textContent = "⚠ 芳乃想删除一个文件，需要你确认";
+
+        const pathLabel = document.createElement("div");
+        pathLabel.className = "approval-label";
+        pathLabel.textContent = "文件";
+        const pathEl = document.createElement("div");
+        pathEl.className = "approval-path";
+        pathEl.textContent = d.file_path || "（未提供路径）";
+
+        const reasonLabel = document.createElement("div");
+        reasonLabel.className = "approval-label";
+        reasonLabel.textContent = "理由";
+        const reasonEl = document.createElement("div");
+        reasonEl.className = "approval-reason";
+        reasonEl.textContent = d.query || "（未说明）";
+
+        const actions = document.createElement("div");
+        actions.className = "edit-actions approval-actions";
+        const okBtn = document.createElement("button");
+        okBtn.className = "edit-save";
+        okBtn.textContent = "同意删除";
+        const noBtn = document.createElement("button");
+        noBtn.className = "edit-cancel";
+        noBtn.textContent = "不同意";
+        actions.appendChild(okBtn);
+        actions.appendChild(noBtn);
+
+        const box = document.createElement("div");
+        box.className = "approval-deny";
+        box.hidden = true;
+        const ta = document.createElement("textarea");
+        ta.className = "edit-input";
+        ta.rows = 2;
+        ta.placeholder = "为什么不同意？（选填，会转告给芳乃）";
+        const denyActions = document.createElement("div");
+        denyActions.className = "edit-actions";
+        const submitBtn = document.createElement("button");
+        submitBtn.className = "edit-save";
+        submitBtn.textContent = "提交";
+        denyActions.appendChild(submitBtn);
+        box.appendChild(ta);
+        box.appendChild(denyActions);
+
+        const note = document.createElement("div");
+        note.className = "approval-note";
+        note.hidden = true;
+
+        card.append(title, pathLabel, pathEl, reasonLabel, reasonEl, actions, box, note);
+        turn.flow.appendChild(card);
+
+        function submit(approved, reason) {
+          if (turn.approvalResolved) return;     // 防连点：第二次提交后端也会回 409
+          turn.approvalResolved = true;
+          okBtn.disabled = noBtn.disabled = submitBtn.disabled = ta.disabled = true;
+          note.hidden = false;
+          note.textContent = approved ? "已同意，正在处理…" : "已拒绝，正在处理…";
+          startResume(approved, reason);
+        }
+
+        okBtn.addEventListener("click", () => submit(true, ""));
+        noBtn.addEventListener("click", () => {
+          if (box.hidden) { box.hidden = false; ta.focus(); return; }   // 先展开理由框，再提交
+          submit(false, ta.value);
+        });
+      }
+
+      // 把用户答复交给后端，续跑被 interrupt 挂起的那一轮。复用同一套 onEvent/收尾逻辑，
+      // 所以续跑的事件直接接着本轮渲染，不会另起一条消息。
+      function startResume(approved, reason) {
+        turn.awaitingApproval = false;   // 若服务端又中断一次，approval_required 会再置 true
+        approvalPending = false;         // 交还按钮：续跑期间恢复成正常的「暂停」态
+        renderSendButton();
+        const ctrl = streamRead(
+          API_BASE_URL + "/answer",
+          { session_id: currentSessionId, approved: approved, reason: reason || "" },
+          {
+            event: onEvent,
+            done: handleDone,
+            close: () => { if (!turn.finalized && !turn.awaitingApproval) finalizeTurn(); },
+            fail: (msg) => {
+              if (turn.finalized) return;
+              showError("提交失败：" + msg);
+              finalizeTurn();
+            },
+          }
+        );
+        activeAbort = ctrl;
+      }
 
       const ctrl = streamRead(
         API_BASE_URL + ((req && req.url) || "/chat/stream"),
         (req && req.body) || { message: text, session_id: currentSessionId },
         {
           event: onEvent,
-          done: (data) => {
-            adoptServerSession(data && data.session_id);
-            finalizeTurn(data);
-          },
-          close: () => { if (!turn.finalized) finalizeTurn(); },   // 断流/中止：保留已收内容
+          done: handleDone,
+          // 断流/中止：保留已收内容。等审批的一轮除外——它没结束，收尾会把输入框解锁、
+          // 让用户可以另起一轮，而后端那条 thread 还停在 interrupt 上。
+          close: () => { if (!turn.finalized && !turn.awaitingApproval) finalizeTurn(); },
           fail: (msg) => {
             if (turn.finalized) return;
             showError("请求失败：" + msg);

@@ -16,6 +16,7 @@ from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+from langgraph.types import Command
 from pydantic import BaseModel
 
 from backend.config import (
@@ -103,6 +104,9 @@ async def lifespan(app: FastAPI):
 
     # 编译 LangGraph 工作流（进程启动时编译一次，后续请求复用）
     app.state.workflow = await build_workflow()
+    # 取出图上的 checkpointer 备用：每轮跑完要把该 thread 的检查点删掉，否则整个对话
+    # 历史的每一轮都会留在内存里（delete_file 的 interrupt 依赖它，见 workflow.build_workflow）。
+    app.state.checkpointer = app.state.workflow.checkpointer
     logger.info("LangGraph 工作流构建完成（含 MCP 文件读取工具）")
 
     if RAG_ENABLED:
@@ -169,9 +173,18 @@ async def chat(req: ChatRequest, request: Request) -> dict:
     initial_state = {"user_message": req.message, "session_id": session_id}
 
     # 2. 异步调用 LangGraph 工作流（内部会组装历史、调用模型、执行 MCP/检索工具、写入历史）
-    result = await request.app.state.workflow.ainvoke(initial_state)
+    #    图挂了 checkpointer，thread_id 因此是必填项；复用 session_id 作为线程标识。
+    result = await request.app.state.workflow.ainvoke(
+        initial_state, config={"configurable": {"thread_id": session_id}}
+    )
+    await _purge_thread(request, session_id)
 
-    # 3. 取出 ai_response 返回
+    # 3. 本路径没有前端可交互，delete_file 的审批走不通：如实告知而不是谎报已删除
+    if result.get("__interrupt__"):
+        logger.info("非流式 /chat 命中人工审批中断，已放弃本轮 session=%s", session_id)
+        return {"response": "（这个请求需要你人工确认后才能继续，请到网页端跟我说一声）", "session_id": session_id}
+
+    # 4. 取出 ai_response 返回
     return {"response": result.get("ai_response", ""), "session_id": session_id}
 
 
@@ -182,14 +195,39 @@ _RUNNING: dict[str, asyncio.Task] = {}
 # 被用户**主动**暂停的会话。run_graph 靠它区分「用户点暂停」（要推收尾事件、正常结束）
 # 与「客户端断开」（没人收了，直接让取消向上传播）。
 _PAUSED: set[str] = set()
+# 等用户答复的删除审批：session_id → interrupt 的 payload（见 delete_file）。
+# 它同时也是 /answer 的准入凭证：图会为不存在的 thread 从头重跑并再弹一次审批，
+# 单靠 thread_id 判断不出「这一轮到底有没有在等答复」，所以必须在这里登记一次。
+_PENDING: dict[str, dict] = {}
 
 
-async def _stream_workflow(request: Request, session_id: str, message: str):
+async def _purge_thread(request: Request, session_id: str) -> None:
+    """删掉该 thread 的全部检查点。
+
+    每轮跑完都要清：图挂了内存版 checkpointer，不清的话整个对话历史的每一轮都会一直
+    压在内存里。清理失败只记日志——它影响的是内存占用，不该让请求失败。
+    """
+    saver = getattr(request.app.state, "checkpointer", None)
+    if saver is None:
+        return
+    try:
+        await saver.adelete_thread(session_id)
+    except Exception:
+        logger.exception("清理检查点失败 session=%s", session_id)
+
+
+async def _stream_workflow(request: Request, session_id: str, message: str | None = None, resume=None):
     """SSE 流式跑一轮工作流：/chat/stream、/chat/edit、/chat/regenerate 共用。
 
     事件契约：session → thinking/tool_call/tool_result/message → done。
     三者的差别**只在进来之前做了什么**（普通对话什么都不做；修改/重新生成先回退本轮
     及其之后的历史），从这里往下完全一致，故合并到一处，避免三份雨伞代码各自漂移。
+
+    删除审批（delete_file 在工具内部 interrupt）：本轮挂起时推
+    approval_required → done(awaiting_approval=true) 收尾。它复用了既有的 done 终止帧，
+    所以 event_source 的收尾判断不用动；区别只在于这一轮**没有结束**——不发 row_id、
+    不清理 thread，等前端把用户答复 POST 到 /answer，再用 resume=Command(resume=…) 进
+    同一个函数续跑（此时带 resume，message 为 None）。
 
     与 /chat（非流式）共用同一个工作流，流式部分的机制：
       1. 每请求建一个 asyncio.Queue，把 emit 回调经 config.configurable 注入工作流节点；
@@ -212,15 +250,38 @@ async def _stream_workflow(request: Request, session_id: str, message: str):
     # result 是「结果信箱」：store_context 写库后会把 (id, 答案) 投进来，
     # 使取消路径也能知道这一轮究竟存没存（见 workflow._get_result_sink）。
     result_box: dict = {}
-    run_config = {"configurable": {"emit": emit, "result": result_box}}
+    # thread_id 是 checkpointer 的硬要求（见 workflow.build_workflow），复用 session_id：
+    # 一个会话就是一个图执行线程，interrupt 的挂起状态也挂在这个键上。
+    run_config = {
+        "configurable": {"emit": emit, "result": result_box, "thread_id": session_id}
+    }
+
+    # 本轮是否停在「等用户审批」。决定收尾时要不要保留 thread 与 _PENDING 登记。
+    awaiting_approval = False
 
     async def run_graph() -> None:
         """驱动工作流；无论成败都以 error(+done) / paused+done / done 收尾，保证流不悬空。"""
+        nonlocal awaiting_approval
         try:
-            result = await request.app.state.workflow.ainvoke(
-                {"user_message": message, "session_id": session_id},
-                config=run_config,
-            )
+            if resume is not None:
+                # 续跑：带上用户答复，从 delete_file 的 interrupt() 处接着往下执行
+                result = await request.app.state.workflow.ainvoke(resume, config=run_config)
+            else:
+                result = await request.app.state.workflow.ainvoke(
+                    {"user_message": message, "session_id": session_id},
+                    config=run_config,
+                )
+            interrupts = result.get("__interrupt__")
+            if interrupts:
+                # 图停在人工审批上：本轮没结束，不发 row_id、不清 thread，等 /answer 续跑
+                awaiting_approval = True
+                _PENDING[session_id] = interrupts[0].value
+                await emit("approval_required", {**interrupts[0].value, "session_id": session_id})
+                await emit(
+                    "done",
+                    {"response": "", "session_id": session_id, "awaiting_approval": True},
+                )
+                return
             await emit(
                 "done",
                 {
@@ -286,6 +347,13 @@ async def _stream_workflow(request: Request, session_id: str, message: str):
                     await task
                 except Exception:
                     pass
+            if not awaiting_approval:
+                # 本轮真结束了（或客户端断开），检查点与待审批登记都该清掉。
+                # 反过来，停在等审批的那一轮必须原样留着：thread 是 /answer 续跑的凭据，
+                # _PENDING 是它「确实在等答复」的凭证。客户端此时断开就等于放弃这次删除，
+                # 走这个分支清干净——这是内存态 checkpointer 的既定代价（见计划）。
+                _PENDING.pop(session_id, None)
+                await _purge_thread(request, session_id)
 
     return StreamingResponse(
         event_source(),
@@ -305,6 +373,42 @@ async def chat_stream(req: ChatRequest, request: Request):
     事件契约与其余细节见 _stream_workflow。
     """
     return await _stream_workflow(request, _resolve_session_id(req.session_id), req.message)
+
+
+class AnswerRequest(BaseModel):
+    """删除审批的答复（前端审批卡「同意 / 不同意」提交上来的）。"""
+
+    session_id: str
+    approved: bool
+    # 拒绝理由，选填；只有在 approved=False 时有意义（会转述给模型）。
+    reason: str | None = None
+
+
+@app.post("/answer")
+async def chat_answer(req: AnswerRequest, request: Request):
+    """人工审批答复 → 续跑被 interrupt 挂起的那一轮（SSE）。
+
+    入参就是 delete_file 里 interrupt() 的返回值：{"approved": …, "reason": …}。
+    用 Command(resume=…) 回到工具内的中断点继续执行，之后的 SSE 事件与普通对话完全一致
+    （同一套 queue/emitter/心跳），前端沿用同一套回调接着本轮渲染。
+    """
+    session_id = (req.session_id or "").strip()
+    if not session_id:
+        raise HTTPException(status_code=400, detail="缺少 session_id")
+
+    # 准入校验必须在这里做，不能只看 thread 存不存在：LangGraph 对不存在的 thread 会
+    # 从头重跑整张图（而不是报错），那会让模型再弹一次审批，看起来像答复没生效。
+    if _PENDING.pop(session_id, None) is None:
+        raise HTTPException(
+            status_code=409,
+            detail="没有待处理的审批（可能已处理过、已经刷新过页面，或服务重启过）",
+        )
+
+    return await _stream_workflow(
+        request,
+        session_id,
+        resume=Command(resume={"approved": req.approved, "reason": req.reason or ""}),
+    )
 
 
 class PauseRequest(BaseModel):

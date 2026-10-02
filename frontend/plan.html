@@ -1,0 +1,783 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>计划管理 · 朝武芳乃</title>
+  <style>
+    :root {
+      /* ── 暖黄色系配色（与聊天/记忆页面保持一致） ── */
+      --bg-top: #FDF7E9;
+      --bg-bottom: #F7EBD4;
+      --card: #FFFFFF;
+      --card-ai: #F1E5C9;
+      --accent: #C9822E;      /* 主色（暖琥珀） */
+      --accent-hover: #AE6C1F;
+      --accent-soft: #E9D3B0;
+      --text: #43392C;        /* 暖深棕文字 */
+      --text-muted: #988972;
+      --border: #E7D9BC;
+      --shadow: 0 1px 2px rgba(120, 90, 40, .08), 0 2px 8px rgba(120, 90, 40, .06);
+
+      /* ── 优先级四象限暖色 ── */
+      --red-bg: #F9E2DF;  --red-fg: #C0412F;   /* 重要紧急 */
+      --orange-bg: #F6E7CC; --orange-fg: #B4691B; /* 重要不紧急 */
+      --yellow-bg: #FBF1C7; --yellow-fg: #9A850A; /* 紧急不重要 */
+      --gray-bg: #EFEAE0; --gray-fg: #857B6D;   /* 不紧急不重要 */
+      --done-fg: #B8AE9D;                        /* 已完成置灰文字 */
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body { height: 100%; }
+
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+                   "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      color: var(--text);
+      background: linear-gradient(180deg, var(--bg-top), var(--bg-bottom));
+      display: flex;
+      flex-direction: column;
+    }
+
+    /* ── 顶部（站点栏 + 视图栏）整体吸顶 ── */
+    .topwrap {
+      flex-shrink: 0;
+      position: sticky;
+      top: 0;
+      z-index: 20;
+    }
+    header {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 12px 20px 8px;
+      background: rgba(255, 252, 244, .78);
+      backdrop-filter: blur(8px);
+      border-bottom: 1px solid var(--border);
+    }
+    .avatar {
+      width: 36px; height: 36px;
+      border-radius: 50%;
+      background: var(--accent);
+      color: #fff;
+      display: grid; place-items: center;
+      font-size: 18px;
+    }
+    .title { font-size: 16px; font-weight: 600; }
+    .subtitle { font-size: 12px; color: var(--text-muted); }
+    .back-link {
+      margin-left: auto;
+      font-size: 14px;
+      color: var(--accent);
+      text-decoration: none;
+      padding: 6px 12px;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      transition: background .2s ease, border-color .2s ease;
+      white-space: nowrap;
+    }
+    .back-link:hover { background: var(--accent-soft); border-color: var(--accent); }
+
+    /* ── 视图导航栏 ── */
+    .toolbar {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 8px;
+      padding: 8px 20px 10px;
+      background: rgba(255, 252, 244, .78);
+      backdrop-filter: blur(8px);
+      border-bottom: 1px solid var(--border);
+    }
+    .views { display: flex; flex-wrap: wrap; gap: 6px; }
+    .nav-btn {
+      border: 1px solid var(--border);
+      background: transparent;
+      color: var(--text-muted);
+      font: inherit;
+      font-size: 14px;
+      padding: 6px 12px;
+      border-radius: 20px;
+      cursor: pointer;
+      transition: background .18s ease, color .18s ease, border-color .18s ease;
+    }
+    .nav-btn:hover { background: var(--accent-soft); color: var(--accent); border-color: var(--accent); }
+    .nav-btn.active {
+      background: var(--accent);
+      color: #fff;
+      border-color: var(--accent);
+      font-weight: 600;
+    }
+
+    .toolbar-spacer { flex: 1; }
+    .btn-new {
+      border: none;
+      border-radius: 20px;
+      padding: 7px 16px;
+      font: inherit;
+      font-size: 14px;
+      font-weight: 600;
+      color: #fff;
+      background: var(--accent);
+      cursor: pointer;
+      box-shadow: var(--shadow);
+      transition: background .18s ease, transform .1s ease;
+      white-space: nowrap;
+    }
+    .btn-new:hover { background: var(--accent-hover); transform: translateY(-1px); }
+
+    /* ── 主区 ── */
+    main {
+      flex: 1;
+      width: 100%;
+      max-width: 880px;
+      margin: 0 auto;
+      padding: 18px 16px 40px;
+    }
+    .list-head {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 10px;
+      margin: 4px 2px 12px;
+      flex-wrap: wrap;
+    }
+    .list-head h1 { font-size: 19px; font-weight: 700; }
+    .list-head .count { font-size: 13px; color: var(--text-muted); }
+
+    .task-list { display: flex; flex-direction: column; gap: 10px; }
+
+    /* ── 任务卡片 ── */
+    .task-card {
+      display: flex;
+      align-items: flex-start;
+      gap: 12px;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 12px 14px;
+      box-shadow: var(--shadow);
+      animation: fadeIn .22s ease;
+      transition: opacity .2s ease;
+    }
+    .task-card.done { opacity: .62; }
+    .task-card.done .task-title {
+      color: var(--done-fg);
+      text-decoration: line-through;
+      text-decoration-color: rgba(184, 174, 157, .8);
+    }
+
+    input.task-check {
+      flex-shrink: 0;
+      width: 20px; height: 20px;
+      margin-top: 2px;
+      accent-color: var(--accent);
+      cursor: pointer;
+    }
+
+    .card-body { flex: 1; min-width: 0; }
+    .task-title {
+      font-size: 15.5px;
+      font-weight: 600;
+      line-height: 1.5;
+      word-break: break-word;
+    }
+    .task-desc {
+      margin-top: 4px;
+      font-size: 13px;
+      line-height: 1.6;
+      color: var(--text-muted);
+      word-break: break-word;
+      white-space: pre-wrap;
+    }
+    .task-meta {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+      margin-top: 8px;
+    }
+    .tag {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      font-size: 12px;
+      line-height: 1;
+      padding: 4px 9px;
+      border-radius: 999px;
+      font-weight: 600;
+      white-space: nowrap;
+    }
+    /* 优先级 */
+    .tag.iu  { background: var(--red-bg);    color: var(--red-fg); }
+    .tag.ino { background: var(--orange-bg); color: var(--orange-fg); }
+    .tag.uio { background: var(--yellow-bg); color: var(--yellow-fg); }
+    .tag.non { background: var(--gray-bg);   color: var(--gray-fg); }
+    /* 所属计划（全部视图里用于区分来源） / 状态（次要标签） */
+    .tag.bucket { background: var(--accent-soft); color: var(--accent-hover); font-weight: 500; }
+    .tag.status { background: var(--gray-bg); color: var(--gray-fg); font-weight: 500; }
+    .task-card.done .tag { opacity: .7; }
+
+    .card-actions { flex-shrink: 0; display: flex; gap: 4px; }
+    .icon-btn {
+      border: 1px solid var(--border);
+      background: #FFFDF6;
+      font-size: 15px;
+      width: 30px; height: 30px;
+      border-radius: 10px;
+      cursor: pointer;
+      display: grid; place-items: center;
+      transition: background .18s ease, border-color .18s ease, transform .1s ease;
+    }
+    .icon-btn:hover { background: var(--accent-soft); border-color: var(--accent); transform: translateY(-1px); }
+    .icon-btn.del:hover { background: #F9E2DF; border-color: var(--red-fg); }
+
+    /* ── 空状态 ── */
+    .empty {
+      text-align: center;
+      color: var(--text-muted);
+      padding: 48px 16px;
+      font-size: 14px;
+      line-height: 2;
+    }
+    .empty .empty-emoji { font-size: 40px; display: block; margin-bottom: 6px; }
+
+    /* ── 弹窗 ── */
+    .modal-mask {
+      position: fixed; inset: 0;
+      background: rgba(60, 44, 22, .38);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 16px;
+      z-index: 50;
+      animation: fadeIn .18s ease;
+    }
+    /* 作者样式的 display:flex 会覆盖 UA 对 hidden 属性默认的 display:none，须显式补上 */
+    .modal-mask[hidden] { display: none; }
+    .modal {
+      width: 100%;
+      max-width: 520px;
+      max-height: calc(100vh - 40px);
+      overflow-y: auto;
+      background: var(--bg-top);
+      border: 1px solid var(--border);
+      border-radius: 20px;
+      box-shadow: 0 12px 40px rgba(80, 55, 20, .22);
+      animation: popIn .2s ease;
+    }
+    .modal.confirm { max-width: 400px; }
+    .modal-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 16px 20px;
+      border-bottom: 1px solid var(--border);
+      font-size: 16px;
+      font-weight: 700;
+    }
+    .modal-x {
+      border: none;
+      background: transparent;
+      font-size: 17px;
+      color: var(--text-muted);
+      cursor: pointer;
+      padding: 4px 6px;
+      border-radius: 8px;
+      line-height: 1;
+    }
+    .modal-x:hover { background: var(--accent-soft); color: var(--accent); }
+
+    .task-form { padding: 18px 20px 20px; display: flex; flex-direction: column; gap: 14px; }
+    .field-label { font-size: 13px; color: var(--text-muted); margin-bottom: 6px; }
+    .field-label .req { color: var(--red-fg); }
+    input[type="text"], textarea, select {
+      width: 100%;
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 10px 13px;
+      font: inherit;
+      font-size: 15px;
+      line-height: 1.5;
+      color: var(--text);
+      background: #fff;
+      outline: none;
+      transition: border-color .2s ease, box-shadow .2s ease;
+    }
+    textarea { min-height: 88px; resize: vertical; }
+    input:focus, textarea:focus, select:focus {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 3px var(--accent-soft);
+    }
+    .form-row {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 12px;
+    }
+    .field-hint { font-size: 12px; color: var(--text-muted); margin-top: 5px; }
+
+    .modal-foot {
+      display: flex;
+      justify-content: flex-end;
+      gap: 10px;
+      margin-top: 4px;
+    }
+    .btn {
+      border-radius: 20px;
+      padding: 9px 24px;
+      font: inherit;
+      font-size: 14px;
+      font-weight: 600;
+      cursor: pointer;
+      border: 1px solid var(--border);
+      background: #fff;
+      color: var(--text);
+      transition: background .18s ease, border-color .18s ease, transform .1s ease;
+    }
+    .btn:hover { background: var(--card-ai); border-color: var(--accent); }
+    .btn.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #fff;
+      box-shadow: var(--shadow);
+    }
+    .btn.primary:hover { background: var(--accent-hover); transform: translateY(-1px); }
+    .btn.danger {
+      background: #B4552D;
+      border-color: #B4552D;
+      color: #fff;
+      box-shadow: var(--shadow);
+    }
+    .btn.danger:hover { background: #9A3F1F; transform: translateY(-1px); }
+
+    .confirm-body { padding: 18px 20px 20px; display: flex; flex-direction: column; gap: 16px; }
+    .confirm-body p { font-size: 14.5px; line-height: 1.7; color: var(--text); word-break: break-word; }
+
+    @keyframes fadeIn { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: translateY(0); } }
+    @keyframes popIn { from { opacity: 0; transform: scale(.96); } to { opacity: 1; transform: scale(1); } }
+
+    /* ── 响应式 ── */
+    @media (max-width: 640px) {
+      body { font-size: 16px; }              /* 移动端基准字号 */
+      header { padding: 10px 14px 8px; }
+      .toolbar { padding: 8px 14px 10px; }
+      .nav-btn { font-size: 13px; padding: 6px 10px; }
+      .btn-new { width: 100%; }              /* 小屏时新建按钮独占一行 */
+      .form-row { grid-template-columns: 1fr; }
+      main { padding: 14px 12px 32px; }
+      .task-card { padding: 11px 12px; gap: 10px; }
+      .task-title { font-size: 16px; }
+    }
+  </style>
+</head>
+<body>
+
+  <div class="topwrap">
+    <header>
+      <div class="avatar">🗓️</div>
+      <div>
+        <div class="title">计划管理</div>
+        <div class="subtitle">日 · 周 · 月 · 年，各自独立规划，互不串扰</div>
+      </div>
+      <a class="back-link" href="/">← 返回聊天</a>
+    </header>
+
+    <nav class="toolbar" aria-label="计划视图">
+      <div class="views" id="views">
+        <button class="nav-btn" data-view="all"    type="button">📋 全部任务</button>
+        <button class="nav-btn" data-view="day"    type="button">📅 日计划</button>
+        <button class="nav-btn" data-view="week"   type="button">📆 周计划</button>
+        <button class="nav-btn" data-view="month"  type="button">📊 月计划</button>
+        <button class="nav-btn" data-view="year"   type="button">📈 年计划</button>
+      </div>
+      <div class="toolbar-spacer"></div>
+      <button class="btn-new" id="addBtn" type="button">＋ 新建任务</button>
+    </nav>
+  </div>
+
+  <main>
+    <div class="list-head">
+      <h1 id="viewTitle">全部任务</h1>
+      <span class="count" id="viewCount">共 0 项</span>
+    </div>
+    <div class="task-list" id="list"></div>
+    <div class="empty" id="empty" hidden>
+      <span class="empty-emoji">🗂️</span>
+      <div id="emptyText">还没有任何计划，点右上角「＋ 新建任务」开始吧。</div>
+    </div>
+  </main>
+
+  <!-- ── 创建 / 编辑任务弹窗 ── -->
+  <div class="modal-mask" id="modal" hidden>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+      <div class="modal-head">
+        <span id="modalTitle">📝 新建任务</span>
+        <button class="modal-x" id="modalX" type="button" aria-label="关闭">✕</button>
+      </div>
+      <form class="task-form" id="taskForm" novalidate>
+        <div>
+          <div class="field-label">任务标题 <span class="req">*</span></div>
+          <input type="text" id="f_title" maxlength="200" placeholder="要做什么？">
+        </div>
+        <div>
+          <div class="field-label">描述</div>
+          <textarea id="f_desc" maxlength="500" placeholder="补充说明（可选）"></textarea>
+          <div class="field-hint"><span id="descCount">0</span>/500</div>
+        </div>
+        <div class="form-row">
+          <div>
+            <div class="field-label">优先级</div>
+            <select id="f_priority"></select>
+          </div>
+          <div>
+            <div class="field-label">状态</div>
+            <select id="f_status"></select>
+          </div>
+        </div>
+        <div class="modal-foot">
+          <button type="button" class="btn" id="btnCancel">取消</button>
+          <button type="submit" class="btn primary" id="btnSubmit">创建</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- ── 删除确认弹窗 ── -->
+  <div class="modal-mask" id="confirmModal" hidden>
+    <div class="modal confirm" role="alertdialog" aria-modal="true" aria-labelledby="confirmText">
+      <div class="modal-head">
+        <span>🗑️ 删除任务</span>
+        <button class="modal-x" id="confirmX" type="button" aria-label="关闭">✕</button>
+      </div>
+      <div class="confirm-body">
+        <p id="confirmText"></p>
+        <div class="modal-foot">
+          <button type="button" class="btn" id="confirmCancel">取消</button>
+          <button type="button" class="btn danger" id="confirmOk">确定</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    "use strict";
+
+    // ═════════════════════ 常量与元数据 ═════════════════════
+    const STORE_KEY = "plan_tasks";
+
+    // 视图 key → 标题 / 描述
+    const PLAN_LABEL = {
+      all:   { name: "全部任务" },
+      day:   { name: "日计划" },
+      week:  { name: "周计划" },
+      month: { name: "月计划" },
+      year:  { name: "年计划" },
+    };
+
+    const PRIORITIES = {
+      important_urgent:       { label: "重要紧急",   icon: "🔴", cls: "iu" },
+      important_not_urgent:   { label: "重要不紧急", icon: "🟠", cls: "ino" },
+      urgent_not_important:   { label: "紧急不重要", icon: "🟡", cls: "uio" },
+      not_urgent_not_important: { label: "不紧急不重要", icon: "⚪", cls: "non" },
+    };
+    const PRIORITY_ORDER = Object.keys(PRIORITIES);   // 0..3：从“重要紧急”到“不紧急不重要”
+
+    const STATUSES = {
+      todo:        "待办",
+      in_progress: "进行中",
+      done:        "已完成",
+      overdue:     "已逾期",
+      shelved:     "已搁置",
+    };
+
+    // 视图独立：每个任务记下它属于哪个计划（scope）。全部任务视图汇总展示所有。
+    // scope 取值：''=只在全部任务 | 'day'|'week'|'month'|'year'=只在该计划视图
+    function isDone(t) { return t.status === "done"; }
+
+    // ═════════════════════ 状态 ═════════════════════
+    let view = "all";                 // all / day / week / month / year
+    let tasks = [];                   // 内存中的任务数组
+
+    // ═════════════════════ 数据持久化（localStorage） ═════════════════════
+    function loadTasks() {
+      try {
+        const raw = JSON.parse(localStorage.getItem(STORE_KEY) || "[]");
+        if (!Array.isArray(raw)) return [];
+        return raw.filter((t) => t && typeof t === "object" && t.title);
+      } catch (_) {
+        return [];
+      }
+    }
+    function saveTasks() {
+      try { localStorage.setItem(STORE_KEY, JSON.stringify(tasks)); }
+      catch (e) { console.error("保存计划失败：", e); }
+    }
+
+    // ═════════════════════ 视图筛选与排序 ═════════════════════
+    function belongsTo(viewName, t) {
+      if (viewName === "all") return true;        // 全部 = 汇总
+      return (t.scope || "") === viewName;        // 其余视图互不串扰
+    }
+
+    // 优先级优先；同优先级内按创建时间新的在前；已完成整体置灰沉底
+    function compareTasks(a, b) {
+      const aDone = isDone(a), bDone = isDone(b);
+      if (aDone !== bDone) return aDone ? 1 : -1;
+      const pa = PRIORITY_ORDER.indexOf(a.priority), pb = PRIORITY_ORDER.indexOf(b.priority);
+      if (pa !== pb) return (pa < 0 ? PRIORITY_ORDER.length : pa) - (pb < 0 ? PRIORITY_ORDER.length : pb);
+      const ca = a.created_at || "", cb = b.created_at || "";
+      return cb > ca ? 1 : cb < ca ? -1 : 0;      // 新 → 旧
+    }
+
+    // ═════════════════════ 渲染 ═════════════════════
+    function el(tag, cls, text) {
+      const node = document.createElement(tag);
+      if (cls) node.className = cls;
+      if (text !== undefined) node.textContent = text;
+      return node;
+    }
+    function tagEl(cls, text, icon) {
+      const s = el("span", "tag " + cls);
+      if (icon) s.appendChild(el("span", null, icon + " "));
+      s.appendChild(el("span", null, text));
+      return s;
+    }
+
+    function buildCard(t) {
+      const card = el("div", "task-card" + (isDone(t) ? " done" : ""));
+      card.dataset.id = t.id;
+
+      const check = document.createElement("input");
+      check.type = "checkbox";
+      check.className = "task-check";
+      check.checked = isDone(t);
+      check.title = isDone(t) ? "标记为未完成" : "标记为已完成";
+      check.setAttribute("aria-label", t.title);
+
+      const body = el("div", "card-body");
+      body.appendChild(el("div", "task-title", t.title));
+      if (t.description) body.appendChild(el("div", "task-desc", t.description));
+
+      const meta = el("div", "task-meta");
+      const prio = PRIORITIES[t.priority];
+      if (prio) meta.appendChild(tagEl(prio.cls, prio.label, prio.icon));
+      // 只有在“全部任务”汇总视图里，才标出任务所属的计划，方便区分来源
+      if (view === "all" && t.scope && PLAN_LABEL[t.scope]) {
+        meta.appendChild(tagEl("bucket", PLAN_LABEL[t.scope].name));
+      }
+      if (t.status && t.status !== "todo" && t.status !== "done") {
+        meta.appendChild(tagEl("status", STATUSES[t.status] || t.status));
+      }
+      body.appendChild(meta);
+
+      const actions = el("div", "card-actions");
+      const editBtn = el("button", "icon-btn", "✏️");
+      editBtn.type = "button"; editBtn.title = "编辑";
+      editBtn.dataset.act = "edit";
+      const delBtn = el("button", "icon-btn del", "🗑️");
+      delBtn.type = "button"; delBtn.title = "删除";
+      delBtn.dataset.act = "del";
+      actions.append(editBtn, delBtn);
+
+      card.append(check, body, actions);
+      return card;
+    }
+
+    function render() {
+      const list = tasks.filter((t) => belongsTo(view, t)).sort(compareTasks);
+
+      document.getElementById("viewTitle").textContent = PLAN_LABEL[view].name;
+      document.getElementById("viewCount").textContent = "共 " + list.length + " 项";
+
+      document.querySelectorAll("#views .nav-btn").forEach((b) => {
+        b.classList.toggle("active", b.dataset.view === view);
+      });
+
+      const listEl = document.getElementById("list");
+      listEl.textContent = "";
+      list.forEach((t) => listEl.appendChild(buildCard(t)));
+
+      const empty = document.getElementById("empty");
+      empty.hidden = list.length !== 0;
+      if (list.length === 0) {
+        const msgs = {
+          all:   "还没有任何计划。点右上角「＋ 新建任务」开始吧。",
+          day:   "日计划还是空的。点「＋ 新建任务」，写下今天要做的事。",
+          week:  "周计划还是空的。点「＋ 新建任务」，安排本周要推进的事。",
+          month: "月计划还是空的。点「＋ 新建任务」，定下这个月的小目标。",
+          year:  "年计划还是空的。点「＋ 新建任务」，写下今年的愿望清单。",
+        };
+        document.getElementById("emptyText").textContent = msgs[view] || msgs.all;
+      }
+
+      document.title = PLAN_LABEL[view].name + " · 朝武芳乃";
+    }
+
+    // ═════════════════════ 新建 / 编辑 弹窗 ═════════════════════
+    const PRIO_KEYS = Object.keys(PRIORITIES);
+    const STATUS_KEYS = Object.keys(STATUSES);
+    // 选项数组：{value, label}，避免 select 显示成 [object Object]
+    const PRIO_OPTIONS = PRIO_KEYS.map((k) => ({ value: k, label: PRIORITIES[k].label }));
+    const STATUS_OPTIONS = STATUS_KEYS.map((k) => ({ value: k, label: STATUSES[k] }));
+    let editingId = null;               // null = 新建模式
+
+    function fillSelect(sel, options, value) {
+      sel.textContent = "";
+      options.forEach((o) => {
+        const opt = document.createElement("option");
+        opt.value = o.value;
+        opt.textContent = o.label;
+        sel.appendChild(opt);
+      });
+      sel.value = value;
+    }
+
+    function openModal(task) {
+      editingId = task ? task.id : null;
+      document.getElementById("modalTitle").textContent = task ? "📝 编辑任务" : "📝 新建任务";
+      document.getElementById("btnSubmit").textContent = task ? "保存" : "创建";
+
+      document.getElementById("f_title").value = task ? task.title : "";
+      document.getElementById("f_desc").value = task ? (task.description || "") : "";
+      fillSelect(document.getElementById("f_priority"), PRIO_OPTIONS,
+                 task ? task.priority : "important_urgent");
+      fillSelect(document.getElementById("f_status"), STATUS_OPTIONS,
+                 task ? task.status : "todo");
+
+      document.getElementById("descCount").textContent = String(task ? (task.description || "").length : 0);
+      // 用标题旁的状态提示：编辑时仅读字段，不必显示
+      document.getElementById("modal").hidden = false;
+      document.getElementById("f_title").focus();
+      if (!task) document.getElementById("f_title").select();
+    }
+    function closeModal() {
+      document.getElementById("modal").hidden = true;
+      editingId = null;
+    }
+
+    function submitForm(e) {
+      e.preventDefault();
+      const title = document.getElementById("f_title").value.trim();
+      const description = document.getElementById("f_desc").value.trim();
+      const priority = document.getElementById("f_priority").value;
+      const status = document.getElementById("f_status").value;
+
+      if (!title) { document.getElementById("f_title").reportValidity(); return; }
+      const now = new Date().toISOString();
+
+      if (editingId) {
+        const t = tasks.find((x) => x.id === editingId);
+        if (t) {
+          t.title = title;
+          t.description = description;
+          t.priority = priority;
+          t.status = status;
+          t.updated_at = now;
+        }
+      } else {
+        // 在哪个计划视图创建，就只归入哪个计划（全部视图 → scope='' 只显示在全部）
+        tasks.push({
+          id: "task_" + Date.now().toString(36) + Math.random().toString(36).slice(2, 7),
+          title,
+          description,
+          scope: view === "all" ? "" : view,
+          priority,
+          status,
+          created_at: now,
+          updated_at: now,
+        });
+      }
+      saveTasks();
+      closeModal();
+      render();
+    }
+
+    let pendingDeleteId = null;
+
+    // 删除前弹出确认框（自定义 modal，避免浏览器原生 confirm）
+    function askDeleteTask(id) {
+      const t = tasks.find((x) => x.id === id);
+      if (!t) return;
+      pendingDeleteId = id;
+      document.getElementById("confirmText").textContent =
+        "确定要删除“" + t.title + "”吗？此操作不可恢复。";
+      document.getElementById("confirmModal").hidden = false;
+    }
+    function closeConfirm() {
+      document.getElementById("confirmModal").hidden = true;
+      pendingDeleteId = null;
+    }
+    function confirmDelete() {
+      if (!pendingDeleteId) return;
+      tasks = tasks.filter((x) => x.id !== pendingDeleteId);
+      saveTasks();
+      closeConfirm();
+      render();
+    }
+
+    // ═════════════════════ 事件绑定 ═════════════════════
+    document.getElementById("views").addEventListener("click", (e) => {
+      const btn = e.target.closest(".nav-btn");
+      if (!btn) return;
+      view = btn.dataset.view;
+      render();
+    });
+
+    document.getElementById("addBtn").addEventListener("click", () => openModal(null));
+
+    // 卡片操作：勾选 / 编辑 / 删除（事件委托）
+    document.getElementById("list").addEventListener("change", (e) => {
+      if (e.target.classList.contains("task-check")) {
+        const t = tasks.find((x) => x.id === e.target.closest(".task-card").dataset.id);
+        if (t) {
+          t.status = e.target.checked ? "done" : "todo";   // 待办 ⇄ 已完成
+          t.updated_at = new Date().toISOString();
+          saveTasks();
+          render();
+        }
+      }
+    });
+    document.getElementById("list").addEventListener("click", (e) => {
+      const btn = e.target.closest(".icon-btn");
+      if (!btn) return;
+      const id = e.target.closest(".task-card").dataset.id;
+      if (btn.dataset.act === "edit") {
+        const t = tasks.find((x) => x.id === id);
+        if (t) openModal(t);
+      } else if (btn.dataset.act === "del") {
+        askDeleteTask(id);
+      }
+    });
+
+    // 任务弹窗关闭：点遮罩 / ✕ / 取消 / Esc
+    document.getElementById("modal").addEventListener("click", (e) => {
+      if (e.target === document.getElementById("modal")) closeModal();
+    });
+    document.getElementById("modalX").addEventListener("click", closeModal);
+    document.getElementById("btnCancel").addEventListener("click", closeModal);
+    // 删除确认弹窗：点遮罩 / ✕ / 取消 / 确定 / Esc
+    document.getElementById("confirmModal").addEventListener("click", (e) => {
+      if (e.target === document.getElementById("confirmModal")) closeConfirm();
+    });
+    document.getElementById("confirmX").addEventListener("click", closeConfirm);
+    document.getElementById("confirmCancel").addEventListener("click", closeConfirm);
+    document.getElementById("confirmOk").addEventListener("click", confirmDelete);
+    document.addEventListener("keydown", (e) => {
+      if (e.key !== "Escape") return;
+      if (!document.getElementById("confirmModal").hidden) closeConfirm();
+      else if (!document.getElementById("modal").hidden) closeModal();
+    });
+
+    const descEl = document.getElementById("f_desc");
+    descEl.addEventListener("input", () => {
+      document.getElementById("descCount").textContent = String(descEl.value.length);
+    });
+
+    document.getElementById("taskForm").addEventListener("submit", submitForm);
+
+    // ═════════════════════ 启动 ═════════════════════
+    tasks = loadTasks();
+    render();
+  </script>
+</body>
+</html>

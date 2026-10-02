@@ -5,6 +5,7 @@
 """
 
 import os
+import shutil
 from pathlib import Path
 from urllib.parse import quote_plus
 
@@ -292,6 +293,60 @@ WRITE_MAX_CHARS = int(os.getenv("WRITE_MAX_CHARS", "100000"))
 # write_file 的 content 进 process_trace 时的截断长度（见 workflow.tools_node）。
 # 正文本身已落盘，trace 只是过程记录；原样入库会灌爆 DB/SSE/前端 localStorage/压缩提示词。
 WRITE_TRACE_CONTENT_CAP = int(os.getenv("WRITE_TRACE_CONTENT_CAP", "500"))
+
+# ── MCP 网络搜索（open-webSearch，Node 子进程）────────────────────────
+# 让 AI 能联网搜索并读取网页正文。与 markdown-writer 同为**可选增量能力**：
+# 连不上只记警告、不阻止启动（node_modules 不入库，全新克隆本来就没有）。
+# 首次使用前先装依赖（package.json 在 vendor/open-websearch，已入库）：
+#   npm install --prefix vendor/open-websearch --omit=dev
+MCP_WEB_SEARCH_ENABLED = os.getenv("MCP_WEB_SEARCH_ENABLED", "1") == "1"
+# 必须用 node 可执行文件 + 绝对路径 index.js 拉起：Windows 上 npm 全局 shim 是 .CMD，
+# 而 MCP stdio 底层是 CreateProcess、不经 cmd.exe，.CMD 无法执行（已实测）。
+# 同理不能用 "npx" 或全局安装包名作为 command。
+WEB_SEARCH_NODE_BIN = os.getenv("WEB_SEARCH_NODE_BIN", shutil.which("node") or "node")
+WEB_SEARCH_SERVER_ENTRY = os.getenv(
+    "WEB_SEARCH_SERVER_ENTRY",
+    str(
+        Path(__file__).resolve().parent.parent
+        / "vendor"
+        / "open-websearch"
+        / "node_modules"
+        / "open-websearch"
+        / "build"
+        / "index.js"
+    ),
+)
+# 默认搜索引擎（baidu / bing / sogou / duckduckgo / exa / brave / juejin / csdn / startpage
+# / hackernews / linuxdo）。中文场景可改 baidu 或 sogou；默认 bing 是权衡中英文后的选择。
+WEB_SEARCH_DEFAULT_ENGINE = os.getenv("WEB_SEARCH_DEFAULT_ENGINE", "bing")
+# 抓取型引擎（bing/baidu/sogou/startpage）都有验证码检测，网络受限时挂代理再说。
+WEB_SEARCH_USE_PROXY = os.getenv("WEB_SEARCH_USE_PROXY", "0") == "1"
+WEB_SEARCH_PROXY_URL = os.getenv("WEB_SEARCH_PROXY_URL", "http://127.0.0.1:7890")
+# 暴露给模型的工具白名单（逗号分隔）。open-webSearch 共提供 6 个工具，其中 4 个是
+# 特定站点文章抓取器（GitHub/CSDN/掘金/linux.do），对陪伴场景是噪音、会稀释模型的选择准确率。
+# 用白名单而非黑名单：它是第三方包，工具集会随版本变，白名单能保证上游新增工具默认不暴露。
+# 留空则回落默认值，免得把能力变哑巴。
+WEB_SEARCH_ALLOWED_TOOLS = os.getenv("WEB_SEARCH_ALLOWED_TOOLS", "search,fetchWebContent")
+WEB_SEARCH_ALLOWED_TOOL_SET = frozenset(
+    s.strip() for s in WEB_SEARCH_ALLOWED_TOOLS.split(",") if s.strip()
+) or frozenset({"search", "fetchWebContent"})
+
+# ── MCP 官方参考服务器（time / fetch，Python 子进程）────────────────────
+# 源码在 vendor/mcp-servers，取自官方 modelcontextprotocol/servers 仓库。两个只读能力：
+# 当前时间/时区换算（此前模型完全没有时间感知）、抓 URL 转正文。均为可选增量能力：
+# 连不上只记警告、不阻止启动，不想用就设 MCP_OFFICIAL_SERVERS_ENABLED=0。
+# 首次使用前先补依赖（源码已入库，不需要 npm install / go build）：
+#   .venv/Scripts/python.exe -m pip install "tzlocal>=5.3.1" \
+#       "markdownify>=0.13.1" "readabilipy>=0.2.0" "protego>=0.3.1"
+MCP_OFFICIAL_SERVERS_ENABLED = os.getenv("MCP_OFFICIAL_SERVERS_ENABLED", "1") == "1"
+MCP_SERVERS_DIR = Path(
+    os.getenv(
+        "MCP_SERVERS_DIR",
+        str(Path(__file__).resolve().parent.parent / "vendor" / "mcp-servers"),
+    )
+)
+# time 服务器要求模型显式传 IANA 时区名，此值写进工具描述当默认提示，免得模型每轮猜时区。
+MCP_TIME_LOCAL_TIMEZONE = os.getenv("MCP_TIME_LOCAL_TIMEZONE", "Asia/Shanghai")
 
 # ── 数据库配置（MySQL）────────────────────────────────────────────
 # 通过环境变量覆盖；未设置时使用下方默认值。密码含特殊字符时已做 URL 编码。

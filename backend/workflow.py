@@ -60,6 +60,7 @@ RECENT_ROUNDS_KEEP 轮以外的全部轮次」交给 LLM 归纳成新摘要（�
 import asyncio
 import json
 import logging
+import os
 import sys
 from pathlib import Path
 from typing import TypedDict
@@ -68,6 +69,7 @@ from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, Tool
 from langchain_core.runnables.config import RunnableConfig
 from langchain_mcp_adapters.client import MultiServerMCPClient
 from langchain_openai import ChatOpenAI
+from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, StateGraph
 from langgraph.prebuilt import ToolNode
 
@@ -86,7 +88,17 @@ from backend.config import (
     MCP_FILE_READER_ENABLED,
     MCP_FILE_READER_MODULE,
     MCP_MARKDOWN_WRITER_ENABLED,
+    MCP_OFFICIAL_SERVERS_ENABLED,
+    MCP_SERVERS_DIR,
+    MCP_TIME_LOCAL_TIMEZONE,
     MARKDOWN_WRITER_BIN,
+    MCP_WEB_SEARCH_ENABLED,
+    WEB_SEARCH_ALLOWED_TOOL_SET,
+    WEB_SEARCH_DEFAULT_ENGINE,
+    WEB_SEARCH_NODE_BIN,
+    WEB_SEARCH_PROXY_URL,
+    WEB_SEARCH_SERVER_ENTRY,
+    WEB_SEARCH_USE_PROXY,
     MAX_TOOL_ROUNDS,
     MODEL_NAME,
     MODEL_REASONING_EFFORT,
@@ -106,6 +118,7 @@ from backend.llm_patch import apply_patches
 from backend.rag.file_tools import (
     _canonical_path,  # 与 file_tools 索引/回读共用同一套路径规范化，避免两边算出不同键
     WRITE_FILE_TOOL_NAME,
+    delete_file,
     handle_read_file_result,
     is_file_read_error,
     read_file,            # 旧 RAG 版读文件工具：代码保留、当前不绑定（见 build_workflow）
@@ -183,6 +196,8 @@ ANSWER_NOTE = (
     "\n\n【输出约定】先充分深度思考；需要补充信息时调用工具（长期记忆检索 / 文件读取 / 文件写入）。"
     "文件写入只在用户明确要求保存、导出或整理成文件时使用——不要为了给自己留记录而擅自写文件；"
     "write_file 的 file_path 给文件名或相对子路径即可（会落在专用输出目录内）。"
+    "delete_file 只在用户明确要求删除某个具体文件时调用，且必须单独占一轮、不要和别的工具一起调用"
+    "（同一轮的工具会在用户答复后重新执行一遍）；被用户拒绝后不要再重试，把拒绝理由转述给用户即可。"
     "最终 content 只输出以朝武芳乃口吻、面向用户的 Markdown 回答，紧扣用户最近的问题；"
     "如需引用检索或读取到的内容自然融入即可，但不要复述你的推理过程，也不要罗列工具名。"
     "正文里不要出现任何小节标题或过程记录（例如「本轮深度思考」「工具调用与结果」"
@@ -1578,17 +1593,154 @@ async def _load_write_tools() -> bool:
     return True
 
 
+async def _load_web_search_tools() -> list:
+    """连接 open-webSearch MCP 服务器，返回可交给模型的联网搜索工具。
+
+    return: list —— 就绪时返回白名单内的工具（默认 search / fetchWebContent）；
+            未就绪返回 []（调用方直接 += 即可，不影响其它任何工具）
+
+    与 _load_mcp_tools 的差异同 _load_write_tools：搜索是**可选增量能力**，连不上只记警告、
+    不让启动失败。file-reader 是核心能力，缺了必须启动报错；而 node_modules 不入库、
+    机器上也未必装了 Node，硬失败会让一个没跑过 npm install 的全新克隆整个应用起不来。
+    想显式关掉就设 MCP_WEB_SEARCH_ENABLED=0，而不是靠崩溃来表达。
+
+    单独用一个 client（而不是塞进 _load_mcp_tools 的 connections）的理由同 _load_write_tools：
+    MultiServerMCPClient.get_tools() 内部是 asyncio.gather(...) 且没有 return_exceptions=True，
+    一个 server 起不来会把另一个的工具一起丢掉——搜索挂掉绝不能连累文件读写。
+
+    另注：不要给 client 传 tool_name_prefix=True——那会让下面按 t.name 白名单过滤失效
+    （现有 _load_mcp_tools 摘 read_file、_load_write_tools 摘 write 同理）。
+    """
+    project_root = Path(__file__).resolve().parent.parent
+    try:
+        client = MultiServerMCPClient(
+            {
+                "web-search": {
+                    # 必须是 node 可执行文件 + 绝对路径 index.js。Windows 上 npm 的
+                    # 全局 shim 是 .CMD，而 stdio 传输底层是 CreateProcess、不经 cmd.exe，
+                    # 写成 "open-websearch" 或 "npx" 都会 FileNotFoundError。
+                    "command": WEB_SEARCH_NODE_BIN,
+                    "args": [WEB_SEARCH_SERVER_ENTRY],
+                    "cwd": str(project_root),
+                    "transport": "stdio",
+                    # MODE 必须锁成 stdio：默认 both 会额外起一个 HTTP 服务，
+                    # 任何往 stdout 的输出都会污染 MCP 的 stdio 协议。
+                    # 其余变量透传给子进程，作为默认引擎/代理配置。
+                    "env": {
+                        "MODE": "stdio",
+                        "DEFAULT_SEARCH_ENGINE": WEB_SEARCH_DEFAULT_ENGINE,
+                        "USE_PROXY": "true" if WEB_SEARCH_USE_PROXY else "false",
+                        "PROXY_URL": WEB_SEARCH_PROXY_URL,
+                        "PYTHONUNBUFFERED": "1",
+                    },
+                }
+            },
+            handle_tool_errors=False,
+        )
+        tools = await client.get_tools()
+    except Exception:
+        logger.warning(
+            "open-webSearch MCP 未就绪，本次不提供联网搜索能力。请先安装依赖："
+            "npm install --prefix vendor/open-websearch --omit=dev（源码见 vendor/open-websearch）；"
+            "或设 MCP_WEB_SEARCH_ENABLED=0 显式关闭。",
+            exc_info=True,
+        )
+        return []
+
+    # 白名单过滤（见 config.WEB_SEARCH_ALLOWED_TOOLS）：open-webSearch 另有 4 个特定站点
+    # 文章抓取器（GitHub/CSDN/掘金/linux.do），对陪伴场景是噪音、会稀释模型的选择准确率。
+    # 用白名单而非黑名单：它是第三方包，工具集会随版本变，白名单能保证上游新增工具默认不暴露。
+    allowed = [t for t in tools if t.name in WEB_SEARCH_ALLOWED_TOOL_SET]
+    skipped = sorted(t.name for t in tools if t.name not in WEB_SEARCH_ALLOWED_TOOL_SET)
+    if skipped:
+        logger.info("已屏蔽 MCP 网络搜索工具（不绑定给模型）：%s", skipped)
+    if not allowed:
+        logger.warning(
+            "open-webSearch 未提供白名单内的任何工具 %s，跳过联网搜索能力",
+            sorted(WEB_SEARCH_ALLOWED_TOOL_SET),
+        )
+        return []
+
+    logger.info("MCP 网络搜索工具已加载：%s", [t.name for t in allowed])
+    return allowed
+
+
+async def _load_official_tools() -> list:
+    """连接 vendor/mcp-servers 下的官方参考服务器，返回可交给模型的工具。
+
+    与 _load_web_search_tools 同属可选增量能力：连不上只记警告、不让启动失败。
+    每个 server 单独一个 client——get_tools() 内部是 asyncio.gather(...) 且没有
+    return_exceptions=True，混在一个 connections 里会让一个 server 挂掉拖走全部工具。
+
+    官方仓库的 filesystem **不能**照这样加进来：它有 read_file / write_file 两个与现有
+    工具同名的工具，而 ToolNode 按工具名索引，同名会被覆盖——write_file 可能落到那个没有
+    沙箱的服务器上，绕掉 file_tools._resolve_write_target 在主进程强制的写入目录限制。
+    """
+    servers = {
+        "time": {
+            "module": "mcp_server_time",
+            "args": ["--local-timezone", MCP_TIME_LOCAL_TIMEZONE],
+            "allowed": {"get_current_time", "convert_time"},
+        },
+        "fetch": {"module": "mcp_server_fetch", "args": [], "allowed": {"fetch"}},
+    }
+    project_root = Path(__file__).resolve().parent.parent
+    tools: list = []
+    for name, spec in servers.items():
+        src = MCP_SERVERS_DIR / name / "src"
+        if not src.is_dir():
+            logger.warning("官方参考服务器 %s 的源码不存在：%s（跳过）", name, src)
+            continue
+        try:
+            client = MultiServerMCPClient(
+                {
+                    name: {
+                        # 用当前解释器，保证子进程与主进程共用同一套 .venv 依赖
+                        "command": sys.executable,
+                        "args": ["-m", spec["module"], *spec["args"]],
+                        "cwd": str(project_root),
+                        "transport": "stdio",
+                        # 这两个 server 是 src/ 布局的包、包里没有 console_scripts 入口，
+                        # 靠 python -m 启动，所以要把 <dir>/src 挂进 PYTHONPATH（追加而非覆盖）。
+                        # 另两个变量沿用文件读取服务器的约定：stdout 是 MCP 协议通道，
+                        # 必须无缓冲 + UTF-8，否则中文正文会乱码或分帧错位。
+                        "env": {
+                            "PYTHONUNBUFFERED": "1",
+                            "PYTHONIOENCODING": "utf-8",
+                            "PYTHONPATH": os.pathsep.join(
+                                p for p in (str(src), os.environ.get("PYTHONPATH")) if p
+                            ),
+                        },
+                    }
+                }
+            )
+            found = await client.get_tools()
+        except Exception:
+            logger.warning(
+                "官方参考服务器 %s 未就绪，跳过它（缺依赖见 config.MCP_OFFICIAL_SERVERS_ENABLED 注释）",
+                name,
+                exc_info=True,
+            )
+            continue
+        tools += [t for t in found if t.name in spec["allowed"]]
+    return tools
+
+
 async def build_workflow():
     """组装并编译 LangGraph 工作流（需在异步启动阶段调用一次）。
 
     在此连接 MCP 文件服务器，把 retrieve_memory 与 MCP 工具合并成统一的绑定模型
     （_llm_with_tools）与工具节点（_tool_node），供各节点复用。
 
-    失败策略**按能力分两种**（有意为之，不是不一致）：
+    失败策略**按能力分三种**（有意为之，不是不一致）：
       - file-reader：按需求约定，连接失败直接把异常抛出，令应用启动失败，不静默降级。
         读路径坏掉会让一个已宣传的核心功能静默失效，硬失败是对的。
       - markdown-writer：可选增量能力，失败只记警告并跳过绑定 write_file（见 _load_write_tools）。
         写路径坏掉只是少一个附加工具，硬失败会让任何没跑过 go build 的机器都起不来。
+      - web-search：同上，可选增量能力，失败只记警告并跳过联网搜索工具（见 _load_web_search_tools）。
+        搜索坏掉不影响任何已有功能，而它依赖 Node 与 vendor 里未入库的 node_modules。
+      - official-servers：同上，可选增量能力，失败只记警告并跳过该服务器的工具
+        （见 _load_official_tools）。它依赖 .venv 里额外装的包，同为按需能力。
     """
     global _tool_node, _llm_with_tools
 
@@ -1612,6 +1764,22 @@ async def build_workflow():
             tools += [write_file]
     else:
         logger.info("MCP 写文件已关闭（MCP_MARKDOWN_WRITER_ENABLED=0）")
+
+    if MCP_WEB_SEARCH_ENABLED:
+        # 软失败：未就绪返回 []，不影响上面任何已加载的工具
+        tools += await _load_web_search_tools()
+    else:
+        logger.info("MCP 网络搜索已关闭（MCP_WEB_SEARCH_ENABLED=0）")
+
+    if MCP_OFFICIAL_SERVERS_ENABLED:
+        # 软失败：逐个 server 处理，坏一个只少那一个的工具
+        tools += await _load_official_tools()
+    else:
+        logger.info("MCP 官方参考服务器已关闭（MCP_OFFICIAL_SERVERS_ENABLED=0）")
+
+    # 删文件是唯一带人工确认的工具，确认逻辑在工具内部用 interrupt() 完成（见 file_tools）。
+    # 它不依赖任何 MCP 服务器，故无条件绑定；由 ToolNode 执行，interrupt() 会把整轮挂起。
+    tools += [delete_file]
 
     _tool_node = ToolNode(tools)
     _llm_with_tools = llm.bind_tools(tools)
@@ -1637,4 +1805,8 @@ async def build_workflow():
     graph.add_edge("store_context", "check_compression")
     graph.add_edge("check_compression", END)
 
-    return graph.compile()
+    # checkpointer 是 interrupt() 的硬前提：没有它 delete_file 里的 interrupt() 直接报错。
+    # 用内存版（进程内、零新增依赖、单进程 uvicorn 够用）；代价是服务重启后未决审批丢失，
+    # 对应地 /answer 会拿 409。thread_id 复用 session_id（见 main.run_config），
+    # 每轮结束后由端点 adelete_thread 清掉，避免整个对话历史都压在内存里。
+    return graph.compile(checkpointer=MemorySaver())
