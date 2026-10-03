@@ -24,7 +24,7 @@ import aiofiles
 # 导入 FastMCP，用于构建 MCP 服务
 from fastmcp import FastMCP
 # 从当前包的 file_handlers 模块导入各文件处理器类和异常类
-from .file_handlers import ExcelHandler, PDFHandler, PPTHandler, WordHandler, FileHandlerError
+from .file_handlers import ExcelHandler, PDFHandler, PPTHandler, TextHandler, WordHandler, FileHandlerError
 
 # 配置日志格式为 INFO 级别
 logging.basicConfig(level=logging.INFO)
@@ -43,6 +43,15 @@ handlers = {
     'ppt': PPTHandler(),
     'docx': WordHandler(),
     'doc': WordHandler(),
+    # 纯文本类统一走 TextHandler（原样返回正文，自动识别 utf-8 / GBK / utf-16）
+    'md': TextHandler(),
+    'markdown': TextHandler(),
+    'txt': TextHandler(),
+    'log': TextHandler(),
+    'csv': TextHandler(),
+    'json': TextHandler(),
+    'yaml': TextHandler(),
+    'yml': TextHandler(),
 }
 
 # 在系统临时目录下创建专用的子目录用于存放上传的文件
@@ -69,7 +78,7 @@ async def read_file(file_path: str, sheet_name: Optional[str] = None, page_range
         5. 返回内容；若出错则捕获并返回错误信息
     return: 文件内容的文本字符串，或错误提示
     """
-    """Read Excel, PDF, PPT, Word files and return content as text."""
+    """Read Excel, PDF, PPT, Word, Markdown and other text files and return content as text."""
     # 尝试处理异常
     try:
         # 将传入的路径字符串转为 Path 对象，并展开用户目录符号 ~
@@ -117,7 +126,8 @@ async def list_supported_formats() -> str:
         "Excel": [".xlsx", ".xls"],
         "PDF": [".pdf"],
         "PowerPoint": [".pptx", ".ppt"],
-        "Word": [".docx", ".doc"]
+        "Word": [".docx", ".doc"],
+        "Text": [".md", ".markdown", ".txt", ".log", ".csv", ".json", ".yaml", ".yml"]
     }
 
     # 构建文本输出
@@ -341,10 +351,19 @@ async def search_documents(keywords: List[str], search_path: str = "~/Documents"
     """
     """Search for specific content in Documents directory and analyze files."""
     if file_types is None:
-        file_types = ["pdf", "docx", "xlsx", "pptx", "doc", "xls", "ppt"]
+        file_types = ["pdf", "docx", "xlsx", "pptx", "doc", "xls", "ppt",
+                      "md", "markdown", "txt", "log", "csv"]
 
     if not keywords:
         return "Keywords are required for search."
+
+    # 统一成「不带点的小写后缀」再拼 glob。模型常按 list_supported_formats 的格式
+    # 传 ".md" 过来，直接拼会得到 "**/*..md"（两个点）→ 一个文件都匹配不到，
+    # 但报告里只显示 "Found 0 files"，看着像目录里没文件，极难排查。
+    file_types = [t.strip().lstrip(".").lower() for t in file_types]
+    file_types = [t for t in file_types if t]
+    if not file_types:
+        return "No valid file types to search. Pass extensions like ['md', 'pdf']."
 
     try:
         search_path = os.path.expanduser(search_path)

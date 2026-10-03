@@ -6,6 +6,7 @@ This package provides an MCP server that can read and analyze:
 - Excel files (.xlsx, .xls)
 - Word documents (.docx, .doc)
 - PowerPoint presentations (.pptx, .ppt)
+- Text files (.md, .markdown, .txt, .log, .csv, .json, .yaml, .yml)
 
 The server supports various operations including:
 - Reading file contents

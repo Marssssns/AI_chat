@@ -1,4 +1,4 @@
-"""文件读取工具：预览探针 + 全文直注（两者都不入库）；以及文件写入工具 write_file、删除工具 delete_file。
+"""文件读取工具：预览探针 + 全文直注（两者都不入库）；以及文件写入工具 write_file / append_file、删除工具 delete_file。
 
 删文件是**唯一带人工确认**的工具，且这个确认在工具内部完成（不走 MCP）：
 
@@ -23,14 +23,21 @@
 
 写文件同理，走另一个 MCP 子进程（markdown-writer，Go）：
 
-    write_file(@tool)         把正文写入 WRITE_OUTPUT_DIR 内的文件。**沙箱在主进程强制**
-                              （见 _resolve_write_target）——markdown-writer 自身没有任何
-                              沙箱，路径校验只有一句「不含 ..」，绝对路径原样接受、后缀不
-                              校验，所以限制目录范围这件事只能由这里做。
+    write_file(@tool)         把正文写入 WRITE_OUTPUT_DIR 内的文件，**整篇覆盖**。
+                              **沙箱在主进程强制**（见 _resolve_write_target）——
+                              markdown-writer 自身没有任何沙箱，路径校验只有一句「不含 ..」，
+                              绝对路径原样接受、后缀不校验，所以限制目录范围这件事只能由这里做。
                               真正落盘走 _write_via_mcp：即 MCP 子进程的 write
                               （临时文件 + rename 的原子写入），由 workflow.build_workflow
                               经 set_mcp_write_file_tool 注入；该原始工具不绑定给模型，
-                              且它连同 verify/json_* 一起被丢弃——模型侧只有 write_file。
+                              且它连同 verify/json_* 一起被丢弃。
+    append_file(@tool)        往已有文件**末尾追加**，原有内容一个字不动。沙箱校验与
+                              write_file 完全同一套、落盘也是同一个 MCP write，区别只在
+                              正文：先经 _read_via_mcp 取回原文件现有正文，拼成
+                              「原文 + 追加内容」再原子写回。markdown-writer 本身没有 append
+                              模式（只有整篇覆盖），所以追加只能这样拼——这也是它必须先
+                              读回原文的原因；读不回原文时宁可报错也不落盘，否则等于清空文件。
+    模型侧只有这两个写工具：write_file / append_file。
 
 以下旧 RAG 链路的代码完整保留、当前**不绑定给模型**（需要时可加回 tools 列表回切）：
 
@@ -75,6 +82,8 @@ logger = logging.getLogger(__name__)
 # 面向模型的写文件工具名。workflow 记 trace / 过滤 file_refs 都要按它判断，
 # 三处必须一致，故在此导出为常量（而不是各写各的字面量）。
 WRITE_FILE_TOOL_NAME = "write_file"
+# 追加写工具名。与上面同理：workflow 按它做 trace 正文截断、并把它排除出 file_refs。
+APPEND_FILE_TOOL_NAME = "append_file"
 
 # 主进程 read_file 解码用的「隐藏」原始 MCP read_file 工具。
 # 由 workflow.build_workflow 在异步启动阶段经 set_mcp_read_file_tool 注入；
@@ -90,6 +99,15 @@ def set_mcp_read_file_tool(raw_tool) -> None:
     """注入原始 MCP read_file 适配器工具（解码走子进程，主进程不 import 文件解析库）。"""
     global _mcp_read_tool
     _mcp_read_tool = raw_tool
+
+
+def is_mcp_read_ready() -> bool:
+    """隐藏的 MCP read 是否已注入。
+
+    append_file 要先读回原文件正文才能拼接，没有它这个工具必然报错——
+    调用方（workflow.build_workflow）据此决定绑不绑，而不是绑上去让模型白烧一轮。
+    """
+    return _mcp_read_tool is not None
 
 
 async def _read_via_mcp(
@@ -236,6 +254,10 @@ async def write_file(file_path: str, content: str) -> str:
     注意: 只在用户明确要求「保存 / 导出 / 写成文件 / 整理成一份」时调用，
           不要为了给自己留记录而擅自写文件；file_path 给文件名即可，不必传绝对路径。
           若要修改已有文件，先 read_file_full 读回原文，再整体重写。
+          禁止擅自修改 skill.md：它是系统提示词的一部分，由用户自己维护，每次改动都会
+          让整轮提示词失效。除非用户在本轮明确要求改它，否则一律不许写入 / 覆盖 skill.md，
+          也不要「顺手」更新它——哪怕你发现它过时、有错、漏了条目，也要先口头告诉用户，
+          由他决定改不改、怎么改。
     return: 写入成功提示（文件名 + 字节数）或错误提示
     """
     target = _resolve_write_target(file_path)
@@ -256,6 +278,71 @@ async def write_file(file_path: str, content: str) -> str:
     if text.startswith("Error:"):
         return text
     return f"已写入 {target.name}（{len(body.encode('utf-8'))} 字节）→ {target}"
+
+
+@tool
+async def append_file(file_path: str, content: str) -> str:
+    """
+    param: file_path - 要追加的文件名或相对子路径（如 "耗时记录.md"、"notes/日志.md"）
+           content - 要追加到文件末尾的正文（Markdown / 纯文本）
+    做什么的: 把一段正文**追加到已有文件的末尾**，文件里原有的内容一个字都不动。
+              和 write_file 的区别：write_file 是**整篇覆盖**（原有内容全没了），
+              append_file 是**只加尾巴**（原有内容原样保留）。往日志 / 记录 / 清单后面
+              续写、或往一份已整理好的文件里补一段时用这个；新建文件、整篇重写用 write_file。
+              只能写入专用输出目录，写到别处会被拒绝。
+    大致流程与解释:
+        1. 把 file_path 解析到输出目录内并做沙箱校验（越界 / 含 .. / 后缀不在白名单一律拒绝）
+            ——与 write_file 同一套校验、同一个 MCP write 落盘
+        2. 文件已存在且非空时，用隐藏的 MCP read 取回它现在的正文；读失败就中止，
+           绝不拿半截内容去覆盖原文件（那等于清空它）。文件不存在或为空则按新建处理
+        3. 拼成「原文 + 追加内容」后调隐藏的 MCP write 原子落盘（临时文件 + rename）
+    注意: 只在用户明确要求「追加 / 续写 / 记到后面 / 再补一段」时调用；
+          不要为了给自己留记录而擅自写文件；file_path 给文件名即可，不必传绝对路径。
+          原文件末尾没有换行时会自动补一个，避免新内容粘在上一行尾部。
+          禁止擅自修改 skill.md：它是系统提示词的一部分，由用户自己维护，每次改动都会
+          让整轮提示词失效。除非用户在本轮明确要求改它，否则一律不许追加 / 覆盖 skill.md，
+          也不要「顺手」更新它——哪怕你发现它过时、有错、漏了条目，也要先口头告诉用户，
+          由他决定改不改、怎么改。
+    return: 追加成功提示（文件名 + 本次追加字节数 + 追加后总字数）或错误提示
+    """
+    target = _resolve_write_target(file_path)
+    if isinstance(target, str):          # 沙箱拒绝：已经是 "Error: " 开头的错误串
+        return target
+
+    body = content if isinstance(content, str) else str(content or "")
+    if not body.strip():
+        return "Error: content 为空，没有可追加的内容"
+    if WRITE_MAX_CHARS > 0 and len(body) > WRITE_MAX_CHARS:
+        # 与 write_file 同口径：只拒绝、不截断；上限只管「本次追加的量」，不是追加后的总长
+        return (
+            f"Error: 单次追加上限 {WRITE_MAX_CHARS} 字，本次 {len(body)} 字；"
+            "请分多次、每次追加一部分"
+        )
+
+    # 取回原文。存在且非空才去读——TextHandler._validate_file 对 0 字节文件直接报错，
+    # 先看大小能把这条例外绕开。主进程只做 stat（不读内容、不写内容），真正读写都在 MCP 子进程。
+    existing = ""
+    try:
+        has_body = target.exists() and target.stat().st_size > 0
+    except OSError as exc:
+        return f"Error: 无法访问 {target.name}：{exc}"
+    if has_body:
+        existing = await _read_via_mcp(str(target))
+        if _is_error_output(existing):
+            # 读不回原文就宁可不写：拿空串去 overwrite 会把整份文件清掉
+            return f"Error: 读取原文件失败，已放弃追加（{existing}）"
+
+    # 原文末尾没有换行时补一个，免得新内容粘在上一行尾部
+    sep = "\n" if existing and not existing.endswith("\n") else ""
+    merged = existing + sep + body
+
+    text = await _write_via_mcp(str(target), merged)
+    if text.startswith("Error:"):
+        return text
+    return (
+        f"已追加到 {target.name}（本次 +{len(body.encode('utf-8'))} 字节，"
+        f"追加后共 {len(merged)} 字）→ {target}"
+    )
 
 
 def _find_bash() -> Optional[str]:
@@ -463,7 +550,8 @@ async def read_file_preview(
     param: file_path - 要读取的本地文件的路径字符串
            sheet_name - 可选，Excel 工作表名称
            page_range - 可选，PDF 页码范围（如 "1-3"）
-    做什么的: 读取本地 Excel/PDF/PPT/Word 文件的「开头预览」（前若干字 + 截断标记），
+    做什么的: 读取本地 Excel/PDF/PPT/Word/文本类（.md/.markdown/.txt/.log/.csv/.json/.yaml/.yml）
+              文件的「开头预览」（前若干字 + 截断标记），
               用来快速判断这份文件是否与用户的问题相关、值不值得读全文。不写入任何存储。
     大致流程与解释:
         1. 调用注入的原始 MCP read_file 工具解码取全文（子进程解码，主进程不引入解析库）
@@ -495,7 +583,8 @@ async def read_file_full(
     param: file_path - 要读取的本地文件的路径字符串
            sheet_name - 可选，Excel 工作表名称
            page_range - 可选，PDF 页码范围（如 "1-3"；读大部头 PDF 用它缩小范围）
-    做什么的: 读取本地 Excel/PDF/PPT/Word 文件的「完整正文」，内容会整段进入上下文，
+    做什么的: 读取本地 Excel/PDF/PPT/Word/文本类（.md/.markdown/.txt/.log/.csv/.json/.yaml/.yml）
+              文件的「完整正文」，内容会整段进入上下文，
               你可以直接引用文件里任意位置的细节，无需再做检索。不写入任何存储。
     大致流程与解释:
         1. 调用注入的原始 MCP read_file 工具解码取全文（子进程解码，主进程不引入解析库）
@@ -531,7 +620,7 @@ async def read_file(
     param: file_path - 要读取的本地文件的路径字符串
            sheet_name - 可选，Excel 工作表名称
            page_range - 可选，PDF 页码范围（如 "1-3"）
-    做什么的: 读取本地 Excel/PDF/PPT/Word 文件并返回其文本内容（完整正文由工作流
+    做什么的: 读取本地 Excel/PDF/PPT/Word/文本类文件并返回其文本内容（完整正文由工作流
               截断为开头预览喂回；需要文中细节时用 search_file_content 检索片段）
     大致流程与解释:
         1. 调用注入的原始 MCP read_file 工具（子进程解码，主进程不引入解析库）

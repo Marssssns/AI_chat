@@ -192,8 +192,49 @@ class WordHandler(BaseFileHandler):
         except Exception as e:
             raise FileHandlerError(f"Word file processing error: {str(e)}")
 
+class TextHandler(BaseFileHandler):
+    """纯文本类文件的读取器：.md / .markdown / .txt / .log / .csv / .json / .yaml / .yml。
+
+    这类文件没有结构可解析，原样返回正文即可，所以解码的鲁棒性就是全部内容：
+    Windows 中文环境下 .md / .txt 常是 GBK 或带 BOM 的 utf-8，统一按下面的顺序试。
+    """
+
+    # 逐个尝试的解码顺序（前一个失败才试下一个，都失败走兜底）：
+    #   utf-8-sig —— 顺带吃掉 BOM，没 BOM 的纯 utf-8 也走这条
+    #   gb18030   —— GBK / GB2312 的超集，中文记事本文件的主要来源
+    #   utf-16    —— 带 BOM 的 utf-16；无 BOM 时 Python 的 utf-16 解码器会直接报错，
+    #                所以放在最后不会误伤前面的结果
+    _ENCODINGS = ("utf-8-sig", "gb18030", "utf-16")
+
+    async def read_file(self, file_path: Path, **kwargs) -> str:
+        self._validate_file(file_path)
+
+        try:
+            loop = asyncio.get_event_loop()
+
+            def read_text():
+                try:
+                    raw = file_path.read_bytes()
+                    for encoding in self._ENCODINGS:
+                        try:
+                            return raw.decode(encoding)
+                        except (UnicodeDecodeError, LookupError):
+                            continue
+                    # 三种都失败：用 replace 兜底出可见的乱码，而不是让整个工具调用失败——
+                    # 读到一部分总比读不到强（模型至少能看到文件大概是什么）。
+                    return raw.decode("utf-8", errors="replace")
+                except Exception as e:
+                    raise FileHandlerError(f"Text file reading error: {str(e)}")
+
+            content = await loop.run_in_executor(None, read_text)
+            return content
+
+        except Exception as e:
+            raise FileHandlerError(f"Text file processing error: {str(e)}")
+
+
 class FileCache:
-    
+
     def __init__(self, max_size: int = 100):
         self.cache: Dict[str, str] = {}
         self.max_size = max_size

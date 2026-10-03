@@ -107,6 +107,7 @@ from backend.config import (
     RAG_ENABLED,
     RECENT_ROUNDS_KEEP,
     REQUEST_TIMEOUT,
+    WRITE_OUTPUT_DIR,
     WRITE_TRACE_CONTENT_CAP,
 )
 from backend.database import (
@@ -118,9 +119,12 @@ from backend.llm_patch import apply_patches
 from backend.rag.file_tools import (
     _canonical_path,  # 与 file_tools 索引/回读共用同一套路径规范化，避免两边算出不同键
     WRITE_FILE_TOOL_NAME,
+    APPEND_FILE_TOOL_NAME,
+    append_file,
     delete_file,
     handle_read_file_result,
     is_file_read_error,
+    is_mcp_read_ready,
     read_file,            # 旧 RAG 版读文件工具：代码保留、当前不绑定（见 build_workflow）
     read_file_full,
     read_file_preview,
@@ -195,7 +199,8 @@ _tool_node: ToolNode | None = None
 ANSWER_NOTE = (
     "\n\n【输出约定】先充分深度思考；需要补充信息时调用工具（长期记忆检索 / 文件读取 / 文件写入）。"
     "文件写入只在用户明确要求保存、导出或整理成文件时使用——不要为了给自己留记录而擅自写文件；"
-    "write_file 的 file_path 给文件名或相对子路径即可（会落在专用输出目录内）。"
+    "write_file 是整篇覆盖、append_file 是只往末尾追写，两者 file_path 都只要文件名或相对子路径"
+    "即可（会落在专用输出目录内）。"
     "delete_file 只在用户明确要求删除某个具体文件时调用，且必须单独占一轮、不要和别的工具一起调用"
     "（同一轮的工具会在用户答复后重新执行一遍）；被用户拒绝后不要再重试，把拒绝理由转述给用户即可。"
     "最终 content 只输出以朝武芳乃口吻、面向用户的 Markdown 回答，紧扣用户最近的问题；"
@@ -537,10 +542,10 @@ def _trace_file_refs(process_trace) -> list:
             continue
         kind = entry.get("kind")
         if kind == "tool_call":
-            # 写入的文件不计入 file_refs：它是模型自己的产物，正文就在同轮 tool_call 参数里。
-            # 计入会导致此后每一轮都按地址重新读盘、把自己的输出重复灌回上下文
+            # 写入 / 追加的文件不计入 file_refs：它是模型自己的产物，正文就在同轮 tool_call
+            # 参数里。计入会导致此后每一轮都按地址重新读盘、把自己的输出重复灌回上下文
             # （每个文件每轮最高 HISTORY_FILE_TEXT_CAP 字）。
-            if _str(entry.get("name")) == WRITE_FILE_TOOL_NAME:
+            if _str(entry.get("name")) in (WRITE_FILE_TOOL_NAME, APPEND_FILE_TOOL_NAME):
                 continue
             _add((entry.get("arguments") or {}).get("file_path"))
         elif kind == "tool_result":
@@ -871,6 +876,26 @@ def _summary_block(summary: str) -> str:
     )
 
 
+def _skill_block() -> str:
+    """每轮现读输出目录的 skill.md，包装成 system 里的一段。
+
+    整份注入而不是走工具：skill.md 本身就是「最小化目录」，把它藏到工具后面，AI 得先
+    调一次工具才知道该调哪个工具，甚至可能压根不调——那就连地图都没有了。每轮现读
+    （而不是启动时读一次）是为了改了立刻生效，不必重启服务；文件不大，内容不变时
+    KV 缓存照常命中。
+    """
+    path = Path(WRITE_OUTPUT_DIR) / "skill.md"
+    try:
+        text = path.read_text(encoding="utf-8").strip()
+    except OSError as exc:
+        # 软失败：读不到就当没有这一块，绝不让对话挂掉（照 _preload_rag_models 的口径）
+        logger.warning("读取 skill.md 失败，本轮跳过：%s", exc)
+        return ""
+    if not text:
+        return ""
+    return f"以下是输出目录的索引 skill.md，里面写清了每个文件什么时候该读。\n{text}"
+
+
 async def prepare_context(state: ChatState) -> dict:
     """节点一：组装对话黑板 dialogue（一次完成，本轮不再变）。
 
@@ -926,11 +951,14 @@ async def prepare_context(state: ChatState) -> dict:
         dialogue.append(HumanMessage(content=user))
         dialogue.extend(_native_turn(row, row.get("id")))
 
-    # 头部 system = persona + 压缩摘要，合成同一条：请求里保持「恰好一条 system 且在
-    # 首位」——DeepSeek 文档示例只有这一种形态。_with_answer_note 追加的输出约定会落
-    # 在它的末尾，作为最后一条指令反而更利。
+    # 头部 system = persona + skill 索引 + 压缩摘要，合成同一条：请求里保持「恰好一条
+    # system 且在首位」——DeepSeek 文档示例只有这一种形态。_with_answer_note 追加的输出
+    # 约定会落在它的末尾，作为最后一条指令反而更利。
+    # 排序：persona 与 skill 都是「长期成立」的，压缩摘要是「本轮状态」，状态贴着对话。
     head = "\n\n".join(
-        part for part in (PERSONA_PROMPT, _summary_block(summary_text)) if part
+        part
+        for part in (PERSONA_PROMPT, _skill_block(), _summary_block(summary_text))
+        if part
     )
     if head:
         dialogue.insert(0, SystemMessage(content=head))
@@ -1065,12 +1093,12 @@ async def tools_node(state: ChatState, config: RunnableConfig) -> dict:
     for c in calls:
         name = c.get("name", "")
         args = c.get("args", {}) or {}
-        # write_file 的 content 是整篇正文：原样进 trace 会一路灌进 process_trace(DB 列)、
-        # SSE 事件、前端工具卡、浏览器 localStorage，还会被压缩提示词 _trace_tool_calls 读走。
-        # 正文本身已经落盘，trace 只是过程记录，故只留一段摘要。
+        # write_file / append_file 的 content 是整篇（或整段）正文：原样进 trace 会一路灌进
+        # process_trace(DB 列)、SSE 事件、前端工具卡、浏览器 localStorage，还会被压缩提示词
+        # _trace_tool_calls 读走。正文本身已经落盘，trace 只是过程记录，故只留一段摘要。
         # 必须新建 dict：args 还挂在待回喂给模型的 AIMessage 上，原地改它会毁掉下一轮的工具调用参数。
         # 截断放在 emit 之前，实时视图与「刷新后按 DB 还原」才渲染得一样。
-        if name == WRITE_FILE_TOOL_NAME and isinstance(args.get("content"), str):
+        if name in (WRITE_FILE_TOOL_NAME, APPEND_FILE_TOOL_NAME) and isinstance(args.get("content"), str):
             args = {**args, "content": _truncate(args["content"], WRITE_TRACE_CONTENT_CAP)}
         # id 必须落 trace：跨轮回带要把这轮还原成原生 assistant(tool_calls)+tool 消息，
         # 而 tool_call_id 是配对硬约束（缺了就只能靠位置猜，某次工具抛异常写一半就错位）。
@@ -1758,10 +1786,15 @@ async def build_workflow():
         logger.info("MCP 文件读取已关闭（MCP_FILE_READER_ENABLED=0），仅保留检索工具")
 
     if MCP_MARKDOWN_WRITER_ENABLED:
-        # 只有隐藏写入器注入成功才绑定 write_file：绑定一个必然报错的工具会白烧一轮
+        # 只有隐藏写入器注入成功才绑定写工具：绑定一个必然报错的工具会白烧一轮
         # 工具调用，还容易被模型当成「已经写好了」。
         if await _load_write_tools():
             tools += [write_file]
+            # append_file 要先读回原文才能拼接，读工具没就绪就别绑（同上的理由）
+            if is_mcp_read_ready():
+                tools += [append_file]
+            else:
+                logger.info("MCP 读取未就绪，本次不绑定 append_file（它需要读回原文）")
     else:
         logger.info("MCP 写文件已关闭（MCP_MARKDOWN_WRITER_ENABLED=0）")
 

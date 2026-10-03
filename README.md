@@ -57,7 +57,7 @@ project/
    ```
 
    > 不构建也能正常启动：写文件是可选增量能力，缺二进制只记一条 warning 并跳过
-   > `write_file` 的绑定，读取等其它能力不受影响（与文件**读取**服务器「连接失败即启动报错」的约定不同）。
+   > `write_file` / `append_file` 的绑定，读取等其它能力不受影响（与文件**读取**服务器「连接失败即启动报错」的约定不同）。
    > 完全不想用就设 `MCP_MARKDOWN_WRITER_ENABLED=0`。
 
 3. 需在 MySQL 建库（默认连接 `ai_memory` 库，账号密码见 `config.py` 的 `DB_*`），表由启动时自动创建。
@@ -144,7 +144,7 @@ LangGraph 工作流包含 3 个节点：**接收用户输入 → 调用大模型
 | 服务器 | 实现 | 模型可见的工具 | 失败策略 |
 |---|---|---|---|
 | `file-reader` | `MCP/server.py`（Python） | `read_file_preview` / `read_file_full` | 启动即报错 |
-| `markdown-writer` | `vendor/markdown-writer-mcp`（Go） | `write_file` | 降级为警告 |
+| `markdown-writer` | `vendor/markdown-writer-mcp`（Go） | `write_file` / `append_file` | 降级为警告 |
 
 两者的原始 MCP 工具（`read_file` / `write`）都**不直接绑定给模型**，而是摘出来当隐藏后端
 （`set_mcp_read_file_tool` / `set_mcp_write_file_tool`），模型只见主进程包装过的版本。
@@ -156,7 +156,8 @@ markdown-writer 的 `verify` / `json_read` / `json_write` / `json_query` 四个�
 `uuid_` 前缀只挡得住绝对路径、**挡不住 `..`**（实测 `../../../../x` 会真的写到 `temp_dir` 之外），
 等于给模型一条绕过 `WRITE_OUTPUT_DIR` 沙箱、写出任意字节（base64）的通道。摘完之后模型对文件系统
 只剩**只读**能力（`read_file_preview` / `read_file_full` / `get_file_info` / `list_supported_formats` /
-`search_documents` / `analyze_file_content`），唯一的写入通道是沙箱内的 `write_file`。
+`search_documents` / `analyze_file_content`），唯一的写入通道是沙箱内的 `write_file` / `append_file`
+（前者整篇覆盖，后者只往末尾追写）。
 
 **写入沙箱**：markdown-writer 自身**没有任何沙箱**（路径校验只有一句「不含 `..`」，绝对路径原样接受、
 后缀不校验），所以目录限制由主进程在 `backend/rag/file_tools._resolve_write_target` 强制——
