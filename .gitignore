@@ -24,7 +24,13 @@ chroma_data/
 *.log
 _ex_tools_probe.py
 _native_context_probe.py
+_todo_write_probe.py
+_sub_graph_probe.py
 test_main.http
+
+# 改大文件前留的整文件备份（如 backend/workflow.py.bak）。没有 git 之外的版本控制
+# 兜底，所以本地留着当回滚点，但不该入库——它是一份会立刻过期的旧副本。
+*.bak
 
 # ── MCP 写文件：编译产物与 AI 写入目录 ──
 # vendor/markdown-writer-mcp/ 是 Go 源码（入库，便于重建）；

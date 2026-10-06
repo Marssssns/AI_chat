@@ -393,6 +393,47 @@
       font-size: 12.5px;
     }
 
+    /* ── 子 agent 折叠块（task 工具派出去的那个独立执行者）──
+       子 agent 的过程**不属于**这一轮的回答：它的推理、工具卡、答案都挂在这层折叠里，
+       默认收起，只露出父 agent 自己写的那句结论。用虚线描边 + 缩进把它和「本轮的」
+       工具卡在视觉上分开——不然用户会以为子 agent 读的文件是父 agent 读的。 */
+    .sub-host:empty { display: none; }
+    .sub-task {
+      font-size: 12.5px;
+      color: var(--text-muted);
+      padding: 2px 4px;
+      border-left: 2px solid var(--accent);
+      padding-left: 8px;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .sub-block {
+      border: 1px dashed var(--border);
+      border-radius: 10px;
+      background: rgba(246, 243, 236, .55);
+      margin: 4px 10px 6px;
+    }
+    .sub-block > summary {
+      cursor: pointer;
+      padding: 6px 10px;
+      font-size: 12.5px;
+      color: var(--text-muted);
+      user-select: none;
+      list-style: none;
+    }
+    .sub-block > summary::-webkit-details-marker { display: none; }
+    .sub-block > summary::after { content: "▸"; float: right; font-size: 11px; }
+    .sub-block[open] > summary::after { content: "▾"; }
+    .sub-flow {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      padding: 0 8px 8px;
+      border-left: 2px solid var(--border);   /* 左侧竖线：一眼看出这是「里面的」内容 */
+      margin-left: 10px;
+    }
+    .sub-flow .tool-card { background: #FBF8F1; }
+
     /* ── 删除审批卡（delete_file 在工具里 interrupt，等用户点同意/不同意）──
        沿用 .tool-card 的语汇（同样的圆角/字号），只用描边色和底色把它和普通工具卡区分开 */
     .approval-card {
@@ -601,10 +642,14 @@
     const MIGRATED_KEY = "ai_chat_migrated_v1";
     // 条目：{role:"user", text} | {role:"ai", text(最终答案), trace?(该轮过程数组)}
     // trace 每项：{kind:"reasoning", text} | {kind:"think_text", text}（工具轮前置正文，非最终答案）
-    //           | {kind:"tool_call", name, arguments}
-    //           | {kind:"tool_result", name, output, full_text?}
+    //           | {kind:"tool_call", id, name, arguments}
+    //           | {kind:"tool_result", tool_call_id, name, output, full_text?, sub_session_id?}
     //           （与后端 process_trace 同 schema；read_file 的 output=≤500 字摘要，
-    //             full_text=完整正文，卡片展示用）
+    //             full_text=完整正文，卡片展示用；
+    //             id / tool_call_id 是配对的硬依据——同轮并行时事件到达顺序不可依赖，
+    //             只能按 id 配对（见 appendTraceToFlow）；
+    //             sub_session_id 只在本次调用是 task 且子会话落了库时才出现，是刷新后
+    //             找回子 agent 折叠块的唯一线索）
     let chatLog = [];
 
     // 工具卡正文（read_file 的 full_text）在 DOM 与 localStorage 中的显示上限。
@@ -702,30 +747,71 @@
       saveHistory();
     }
 
+    // ── 工具卡的 DOM 构造（实时 onEvent 与刷新还原共用，保证两处结构一致）──
+    // 返回 {card, res, subHost}：res 是那个还写着「运行中…」的结果 <pre>，由调用方在
+    // 拿到 tool_result 时填上；subHost 是「子 agent 折叠块」的挂载点，夹在参数与结果
+    // 之间——读起来就是「派它去干 →（它的过程）→ 它交回了什么」。
+    function buildToolCard(name, args) {
+      const card = document.createElement("div");
+      card.className = "tool-card";
+      const title = document.createElement("div");
+      title.className = "tool-title";
+      title.textContent = "🔧 " + (name || "工具");
+      const argsLabel = document.createElement("div");
+      argsLabel.className = "tool-label";
+      argsLabel.textContent = "参数";
+      const argsEl = document.createElement("pre");
+      argsEl.textContent = JSON.stringify(args || {}, null, 2);
+      const subHost = document.createElement("div");
+      subHost.className = "sub-host";
+      const resLabel = document.createElement("div");
+      resLabel.className = "tool-label";
+      resLabel.textContent = "结果";
+      const res = document.createElement("pre");
+      res.textContent = "运行中…";
+      card.appendChild(title);
+      card.appendChild(argsLabel); card.appendChild(argsEl);
+      card.appendChild(subHost);
+      card.appendChild(resLabel); card.appendChild(res);
+      return { card, res, subHost };
+    }
+
+    // 思考面板（默认折叠），返回可累积文本的 body。
+    function buildThinkPanel(parent, label) {
+      const panel = document.createElement("details");
+      panel.className = "think-panel";            // 无 open 属性 → 默认折叠
+      const summary = document.createElement("summary");
+      summary.textContent = label;
+      const body = document.createElement("div");
+      body.className = "think-body";
+      panel.appendChild(summary);
+      panel.appendChild(body);
+      parent.appendChild(panel);
+      return body;
+    }
+
     // 把一段 trace（localStorage v2 / 后端 process_trace 统一 schema）按序重建为 DOM：
     // 连续 reasoning 合成一个「默认折叠」思考面板（遇工具则另开下一面板），
-    // tool_call 建卡、tool_result 填结果（FIFO），与实时 onEvent 的 DOM 结构一致。
+    // tool_call 建卡、tool_result 填结果，与实时 onEvent 的 DOM 结构一致。
+    //
+    // 配对**按 id**，不按到达位置：同轮并行时 trace 的形状是 [callA, callB, resultA,
+    // resultB]（tools_node 先推完所有 call 再推完所有 result），FIFO 会把 resultA 填到
+    // B 的卡上、resultB 无处可去。老数据没有 id，才退回 FIFO 兜底。
     function appendTraceToFlow(flow, trace) {
       let openBody = null;          // 当前正在累积文本的思考面板体
       let panelCount = 0;           // 思考面板计数（用于“第 N 轮”标签）
-      const pendingResults = [];    // 等待 tool_result 填写的卡片结果节点（FIFO）
+      const byId = new Map();       // tool_call.id → {res, host}
+      const noId = [];              // 没有 id 的老数据：退回 FIFO
       for (const e of trace || []) {
         if (!e || typeof e !== "object") continue;
         const kind = e.kind;
         if (kind === "reasoning" && e.text) {
           if (!openBody) {
             panelCount += 1;
-            const panel = document.createElement("details");
-            panel.className = "think-panel";      // 无 open 属性 → 默认折叠
-            const summary = document.createElement("summary");
-            summary.textContent =
-              panelCount === 1 ? "已深度思考" : `已深度思考（第 ${panelCount} 轮）`;
-            const body = document.createElement("div");
-            body.className = "think-body";
-            panel.appendChild(summary);
-            panel.appendChild(body);
-            flow.appendChild(panel);
-            openBody = body;
+            openBody = buildThinkPanel(
+              flow,
+              panelCount === 1 ? "已深度思考" : `已深度思考（第 ${panelCount} 轮）`
+            );
           }
           openBody.textContent += e.text;
         } else if (kind === "think_text" && e.text) {
@@ -737,34 +823,186 @@
           renderMarkdownInto(md, e.text, false);
         } else if (kind === "tool_call") {
           openBody = null;                          // 工具分隔 → 下次 reasoning 另开面板
-          const card = document.createElement("div");
-          card.className = "tool-card";
-          const title = document.createElement("div");
-          title.className = "tool-title";
-          title.textContent = "🔧 " + (e.name || "工具");
-          const argsLabel = document.createElement("div");
-          argsLabel.className = "tool-label";
-          argsLabel.textContent = "参数";
-          const args = document.createElement("pre");
-          args.textContent = JSON.stringify(e.arguments || {}, null, 2);
-          const resLabel = document.createElement("div");
-          resLabel.className = "tool-label";
-          resLabel.textContent = "结果";
-          const res = document.createElement("pre");
-          res.textContent = "运行中…";
-          card.appendChild(title);
-          card.appendChild(argsLabel); card.appendChild(args);
-          card.appendChild(resLabel); card.appendChild(res);
+          const { card, res, subHost } = buildToolCard(e.name, e.arguments);
           flow.appendChild(card);
-          pendingResults.push(res);
+          const slot = { res, host: subHost };
+          if (e.id) byId.set(e.id, slot); else noId.push(slot);
         } else if (kind === "tool_result") {
           openBody = null;
-          const res = pendingResults.shift();
+          const slot =
+            (e.tool_call_id ? byId.get(e.tool_call_id) : null) || noId.shift() || null;
           // 卡片显示：read_file 优先全文(full_text，已归一/兜底)，老数据回退 output。
           // 与实时 onEvent 的 tool_result 分支用同一 displayToolPayload → 还原与实时一致。
-          if (res) res.textContent = displayToolPayload(e);
+          if (slot) slot.res.textContent = displayToolPayload(e);
+          // 刷新一致性：子 agent 的痕迹只以 sub_session_id 这条链接存在父的 trace 里
+          // （它的推理/工具/答案全在另一个会话）。在这里把折叠块重建出来，内容等用户
+          // 展开时再去拉——不这么做，刷新后子 agent 那块就凭空消失了。
+          if (e.sub_session_id && slot) {
+            attachSubBlock(slot.host, e.sub_session_id, replaySubRegistry, e.sub_session_id);
+          }
         }
       }
+    }
+
+    // 刷新还原路径的子块登记表：键是 sub_session_id（trace 里只有它，没有 call_id）。
+    const replaySubRegistry = new Map();
+
+    // 建/取一个子 agent 折叠块。key 用 call_id（实时）或 sub_session_id（还原）——
+    // 两条路径各自独立去重，同一块不会建两次。
+    // 之所以**懒加载**：子 agent 的过程动辄几十条消息，而多数时候用户只需要看父 agent
+    // 写的那句结论；展开才拉，把代价压在真要看的人身上。
+    function attachSubBlock(host, key, registry, subSessionId) {
+      let blk = registry.get(key);
+      if (blk) {
+        // 已有块但此前不知道子会话 id（实时路径先由 sub_* 事件建块，id 那时就有了；
+        // 这里只在极端顺序下补一次），补上后仍可懒加载。
+        if (subSessionId && !blk.subSessionId) blk.subSessionId = subSessionId;
+        return blk;
+      }
+      const details = document.createElement("details");
+      details.className = "sub-block";
+      const summary = document.createElement("summary");
+      summary.textContent = "🤖 子 agent 执行过程";
+      const flow = document.createElement("div");
+      flow.className = "sub-flow";
+      details.appendChild(summary);
+      details.appendChild(flow);
+      host.appendChild(details);
+
+      blk = {
+        details,
+        flow,
+        subSessionId: subSessionId || null,
+        loaded: false,
+        loading: false,
+        // 实时渲染游标（懒加载路径不用这些）
+        thinkBody: null,
+        thinkCount: 0,
+        byId: new Map(),
+        noId: [],
+      };
+      registry.set(key, blk);
+      // 展开时才拉子会话内容。一回拉不到（子任务失败没有落库行）就留个说明，
+      // 不要静默留白——用户会以为是坏了。
+      details.addEventListener("toggle", () => { if (details.open) loadSubSession(blk); });
+      return blk;
+    }
+
+    // 拉取子会话并把它的一行行（用户输入 + 原生 trace + 答案）重放进折叠块。
+    // 与父会话用的是同一个 /history 端点、同一个 appendTraceToFlow → 所见与父一致。
+    async function loadSubSession(blk) {
+      if (blk.loaded || blk.loading) return;
+      if (!blk.subSessionId) {
+        blk.loaded = true;
+        blk.flow.textContent = "（这一轮没有留下子会话记录）";
+        return;
+      }
+      blk.loading = true;
+      try {
+        const resp = await fetch(
+          API_BASE_URL + "/history?limit=50&session_id=" +
+            encodeURIComponent(blk.subSessionId)
+        );
+        if (!resp.ok) throw new Error("HTTP " + resp.status);
+        const rows = await resp.json();
+        if (!Array.isArray(rows) || !rows.length) {
+          blk.flow.textContent = "（这一轮没有留下子会话记录）";
+        } else {
+          for (const r of rows) {
+            if (!r) continue;
+            const u = (r.user_message || "").trim();
+            if (u) {
+              const task = document.createElement("div");
+              task.className = "sub-task";
+              task.textContent = "任务：" + u;
+              blk.flow.appendChild(task);
+            }
+            const trace = capTrace(r.process_trace);
+            if (trace.length) appendTraceToFlow(blk.flow, trace);
+            const a = (r.assistant_message || "").trim();
+            if (a) {
+              const md = document.createElement("div");
+              md.className = "answer md";
+              blk.flow.appendChild(md);
+              renderMarkdownInto(md, a, true);
+            }
+          }
+        }
+        blk.loaded = true;
+      } catch (err) {
+        blk.flow.textContent = "（拉取子 agent 过程失败：" + (err && err.message) + "）";
+      } finally {
+        blk.loading = false;
+      }
+    }
+
+    // 实时路径的子块登记表：键是父这一轮 task 调用的 call_id。
+    // 表挂在 turn 上而不是模块级——不同轮次的 call_id 理论上不会撞，但按轮隔离更省心，
+    // 也让「关掉这一轮」时整张表随之消失。
+    function subRegistryOf(turn) {
+      if (!turn.subBlocks) turn.subBlocks = new Map();
+      return turn.subBlocks;
+    }
+
+    // 把一条 sub_* 事件渲染进对应的子 agent 折叠块（懒加载的反面：正在跑，得实时看）。
+    // 结构刻意与父那一套一样（思考面板 / 工具卡 / 文本块），只是缩进+虚线框区分开。
+    function pushSubEvent(turn, name, d) {
+      const key = (d && d.call_id) || (d && d.sub_session_id) || "_";
+      // 宿主是 task 那张卡里的挂载点（cardById 存的就是 subHost）：子 agent 的过程
+      // 挂在派它出去的那张卡里。卡还没建（事件先于 tool_call 到达，正常不会）就退回本轮。
+      const host = (turn.cardById && turn.cardById.get(key)) || turn.flow;
+      const blk = attachSubBlock(host, key, subRegistryOf(turn), d && d.sub_session_id);
+      switch (name) {
+        case "sub_thinking": {
+          const text = d && d.text;
+          if (!text) break;
+          if (!blk.thinkBody) {
+            blk.thinkCount += 1;
+            blk.thinkBody = buildThinkPanel(
+              blk.flow,
+              blk.thinkCount === 1 ? "子 agent 思考" : `子 agent 思考（第 ${blk.thinkCount} 轮）`
+            );
+          }
+          blk.thinkBody.textContent += text;
+          break;
+        }
+        case "sub_tool_call": {
+          blk.thinkBody = null;                     // 工具分隔 → 下次思考另开面板
+          const { card, res, subHost } = buildToolCard(d && d.name, d && d.arguments);
+          blk.flow.appendChild(card);
+          const slot = { res, host: subHost };
+          if (d && d.id) blk.byId.set(d.id, slot); else blk.noId.push(slot);
+          break;
+        }
+        case "sub_tool_result": {
+          blk.thinkBody = null;
+          const slot =
+            (d && d.tool_call_id ? blk.byId.get(d.tool_call_id) : null) ||
+            blk.noId.shift() || null;
+          if (slot) slot.res.textContent = displayToolPayload(d);
+          break;
+        }
+        case "sub_message": {
+          if (!(d && d.text)) break;
+          // 子 agent 的答案会分片到达：接着上一块文本继续写，不每片开一个新块
+          const last = blk.flow.lastElementChild;
+          let md =
+            blk.lastWasMessage && last && last.classList.contains("answer") ? last : null;
+          if (!md) {
+            md = document.createElement("div");
+            md.className = "answer md";
+            blk.flow.appendChild(md);
+            blk.subText = "";
+          }
+          blk.subText += d.text;
+          renderMarkdownInto(md, blk.subText, false);
+          blk.lastWasMessage = true;
+          break;
+        }
+      }
+      if (name !== "sub_message") blk.lastWasMessage = false;
+      blk.loaded = true;   // 实时已经填过了，展开时不必再拉一次
+      followBottomIfNeeded();
     }
 
     // 历史恢复 / 非流式 AI 消息：有 trace 则先重放思考面板与工具卡，再渲染 Markdown 答案；
@@ -1432,7 +1670,13 @@
         activeThinkBody: null, // 正在接收文本的思考面板体
         answerWrap: null,
         needsNewText: false,   // 下一段 message 须另开文本节点（工具后的最终答案，区别于前置正文）
-        pendingCards: [],      // 等待 tool_result 填写的卡片结果节点（FIFO）
+        // 等待 tool_result 填写的卡片结果节点。**按 id 配对**（同轮并行时事件到达顺序
+        // 不可依赖），没有 id 的老事件才退回 FIFO。cardById 另存整张卡：子 agent 的
+        // 折叠块要挂在派它出去的那张 task 卡里。
+        pendingCards: new Map(),   // tool_call.id → {res, host}
+        pendingNoId: [],           // 无 id 时的 FIFO 兜底
+        cardById: new Map(),       // tool_call.id → 卡内的子块挂载点（子 agent 折叠块用它当宿主）
+        subBlocks: new Map(),      // call_id → 子 agent 折叠块（见 attachSubBlock）
         thinkRounds: 0,
         trace: [],             // 本轮过程记录（与后端 process_trace 同 schema），随 AI 条目入本地历史
         curReasoning: "",      // 当前思考面板正在累积的推理文本（转场时归档进 trace）
@@ -1602,32 +1846,24 @@
               turn.aiText = "";
             }
             turn.needsNewText = true;  // 之后到来的 message 另开文本节点（最终答案候选）
+            // id 必须入 trace：同轮并行时前端拿到的是一串没有先后关系的 call/result，
+            // 靠它才对得上；刷新重放也靠它（localStorage 快照与 DB 是同一份 schema）。
             turn.trace.push({
               kind: "tool_call",
+              id: (d && d.id) || null,
               name: (d && d.name) || "",
               arguments: (d && d.arguments) || {},
             });
             ensureBubble();
-            const card = document.createElement("div");
-            card.className = "tool-card";
-            const title = document.createElement("div");
-            title.className = "tool-title";
-            title.textContent = "🔧 " + ((d && d.name) || "工具");
-            const argsLabel = document.createElement("div");
-            argsLabel.className = "tool-label";
-            argsLabel.textContent = "参数";
-            const args = document.createElement("pre");
-            args.textContent = JSON.stringify((d && d.arguments) || {}, null, 2);
-            const resLabel = document.createElement("div");
-            resLabel.className = "tool-label";
-            resLabel.textContent = "结果";
-            const res = document.createElement("pre");
-            res.textContent = "运行中…";
-            card.appendChild(title);
-            card.appendChild(argsLabel); card.appendChild(args);
-            card.appendChild(resLabel); card.appendChild(res);
+            const { card, res, subHost } = buildToolCard(d && d.name, d && d.arguments);
             turn.flow.appendChild(card);              // 按到达时序排在本轮思考之后
-            turn.pendingCards.push(res);
+            const slot = { res, host: subHost };
+            if (d && d.id) {
+              turn.pendingCards.set(d.id, slot);
+              turn.cardById.set(d.id, subHost);       // 子 agent 的折叠块挂进这张卡
+            } else {
+              turn.pendingNoId.push(slot);
+            }
             turn.phase = "tool";                       // 本轮思考结束
             followBottomIfNeeded();
             break;
@@ -1637,14 +1873,26 @@
             // DOM 卡片展示全文（超上限截断）；入 trace 的 full_text 同样先截断，
             // 使写进 localStorage 的本地快照体积有界、还原时所见与实时一致。
             const full = (d && d.full_text != null) ? normToolText(d.full_text) : undefined;
+            const subSid = d && d.sub_session_id;
             turn.trace.push({
               kind: "tool_result",
+              tool_call_id: (d && d.tool_call_id) || null,
               name: (d && d.name) || "",
               output: (d && d.output != null) ? d.output : "",
               ...(full !== undefined ? { full_text: full } : {}),
+              // 子会话 id 是刷新后找回折叠块的唯一线索（子 agent 的痕迹全在另一个会话）。
+              // 子任务失败时后端不发它——那时没有子会话行，写了会指向空会话。
+              ...(subSid ? { sub_session_id: subSid } : {}),
             });
-            const el = turn.pendingCards.shift();
-            if (el) el.textContent = displayToolPayload(d);
+            const cid = d && d.tool_call_id;
+            const slot = (cid && turn.pendingCards.get(cid)) || turn.pendingNoId.shift() || null;
+            if (cid) turn.pendingCards.delete(cid);
+            if (slot) slot.res.textContent = displayToolPayload(d);
+            // 子 agent 一个事件都没推（极快或直接失败）时折叠块还没建：这里补一个，
+            // 展开时才去拉它的过程，别让「有子会话」这件事在界面上消失。
+            if (subSid && slot && cid && !turn.subBlocks.has(cid)) {
+              attachSubBlock(slot.host, cid, turn.subBlocks, subSid);   // loaded=false → 展开时拉
+            }
             followBottomIfNeeded();
             break;
           }
@@ -1654,6 +1902,19 @@
               turn.aiText += d.text;
               scheduleAnswer();
             }
+            break;
+          }
+          // 子 agent 的事件（task 工具把父的 emitter 包了一层，加 sub_ 前缀转发）。
+          // 它们**不是**本轮的思考/答案：绝不能进 turn.aiText、turn.trace 或思考面板——
+          // 那些是父 agent 的气泡，混进去就等于把子 agent 的话当成父说的话说给用户听。
+          // 全部挂进对应的折叠块，父的气泡只保留 task 那张工具卡的返回值（子 agent 结论）。
+          // 复用同一批渲染函数（buildThinkPanel / buildToolCard），只是换了容器。
+          case "sub_thinking":
+          case "sub_tool_call":
+          case "sub_tool_result":
+          case "sub_message": {
+            ensureBubble();
+            pushSubEvent(turn, name, d || {});
             break;
           }
           case "error": {
@@ -1686,8 +1947,10 @@
             flushReasoning();
             // 这一轮的工具卡是在同一个 tools_node 里推的，结果要等用户答复后重跑那一轮
             // 才会回来。留着「运行中…」会骗人，先把它们改成等待态。
-            turn.pendingCards.forEach((el) => { el.textContent = "等待你确认…"; });
-            turn.pendingCards = [];
+            turn.pendingCards.forEach((slot) => { slot.res.textContent = "等待你确认…"; });
+            turn.pendingCards.clear();
+            turn.pendingNoId.forEach((slot) => { slot.res.textContent = "等待你确认…"; });
+            turn.pendingNoId = [];
             renderApprovalCard(d || {});
             followBottomIfNeeded();
             break;

@@ -331,6 +331,44 @@ WEB_SEARCH_ALLOWED_TOOL_SET = frozenset(
     s.strip() for s in WEB_SEARCH_ALLOWED_TOOLS.split(",") if s.strip()
 ) or frozenset({"search", "fetchWebContent"})
 
+# ── 网页渲染抓取（agent-browser 无头 Chromium，进程内工具）──────────────
+# 专治「静态抓取只拿到空壳」的 SPA 页面：真正执行页面 JS 后再读渲染结果。
+# 与 web-search 同为**可选增量能力**：未就绪只记警告、不阻止启动。
+# 依赖外部 CLI，不在 requirements.txt 里（装不装都不影响启动）：
+#   npm install -g agent-browser
+# 本工具**不新开 MCP 子进程**，直接在主进程 subprocess 调 CLI，理由见 backend/web_tools.py。
+WEB_FETCH_ENABLED = os.getenv("WEB_FETCH_ENABLED", "1") == "1"
+# agent-browser 原生可执行文件路径。留空则自动推导（Windows 上是 npm 全局目录下的
+# node_modules/agent-browser/bin/agent-browser-win32-x64.exe）。
+# 注意**不要**指向 agent-browser.cmd 那个 shim：它是批处理外套，调它必须 shell=True，
+# 引号转义和命令注入的风险就都跟着来了，故 web_tools 会主动拒收 .cmd/.bat/.ps1。
+AGENT_BROWSER_BIN = os.getenv("AGENT_BROWSER_BIN", "")
+# 无头浏览器可执行文件路径。留空则自动匹配 ms-playwright 缓存里的 Chromium，
+# 再退到系统 Chrome / Edge。不喂这个值 agent-browser 会报 "Chrome not found"
+# （它自己的探测翻遍四处也找不到 Playwright 那份）。
+AGENT_BROWSER_CHROMIUM = os.getenv("AGENT_BROWSER_CHROMIUM", "")
+# 页面打开后的渲染等待毫秒数。SPA 的正文要等接口回来才进 DOM，给太短会抓到空白。
+WEB_FETCH_WAIT_MS = int(os.getenv("WEB_FETCH_WAIT_MS", "6000"))
+# 单次抓取的超时秒数。拉起一次浏览器本身就要 5-10 秒，别给太紧。
+WEB_FETCH_TIMEOUT_SEC = float(os.getenv("WEB_FETCH_TIMEOUT_SEC", "60"))
+# fetch_rendered_preview 返回给模型的预览长度（字符），与 READ_FILE_PREVIEW_CHARS 同口径。
+WEB_FETCH_PREVIEW_CHARS = int(os.getenv("WEB_FETCH_PREVIEW_CHARS", "500"))
+# fetch_rendered_full 注入上下文的正文上限（字符）。0 = 不限（默认，与 READ_FILE_FULL_MAX_CHARS 同口径）。
+WEB_FETCH_FULL_MAX_CHARS = int(os.getenv("WEB_FETCH_FULL_MAX_CHARS", "0"))
+
+# 虚拟列表滚动累积（通用兜底路径）──────────────────────────────────────
+# 聊天/信息流类页面常用虚拟列表：DOM 里只保留视口附近那一窗，滚过去的节点立刻回收。
+# 这时直接读 DOM 只能拿到一小片（实测某分享页只拿到全文的 5.5%），必须滚动累积。
+# 每次 eval 只滚几屏就回传一次——把整个滚到底塞进一次 eval 会撞 CLI 的连接超时。
+WEB_FETCH_SWEEP_BATCH = int(os.getenv("WEB_FETCH_SWEEP_BATCH", "8"))      # 每批滚动步数
+WEB_FETCH_SWEEP_WAIT_MS = int(os.getenv("WEB_FETCH_SWEEP_WAIT_MS", "600"))  # 每步等渲染毫秒数
+WEB_FETCH_SWEEP_TIMEOUT_SEC = float(os.getenv("WEB_FETCH_SWEEP_TIMEOUT_SEC", "240"))  # 整轮总预算
+
+# DeepSeek 分享页快捷通道：识别出分享链接就直接打它的内容接口，不走浏览器。
+# 那份接口一次给全（实测 376 条消息 / 47.7 万字），比滚 DOM 又快又完整。
+# 接口失败会自动落回浏览器滚动路径，故默认开着没坏处。
+WEB_FETCH_INCLUDE_THINKING = os.getenv("WEB_FETCH_INCLUDE_THINKING", "0") == "1"
+
 # ── MCP 官方参考服务器（time / fetch，Python 子进程）────────────────────
 # 源码在 vendor/mcp-servers，取自官方 modelcontextprotocol/servers 仓库。两个只读能力：
 # 当前时间/时区换算（此前模型完全没有时间感知）、抓 URL 转正文。均为可选增量能力：
@@ -400,6 +438,15 @@ CHROMA_MIN_RELEVANCE = float(os.getenv("CHROMA_MIN_RELEVANCE", "0.35"))  # 低�
 
 # 工具调用限制：单次对话最多工具调用次数
 MAX_TOOL_ROUNDS = int(os.getenv("MAX_TOOL_ROUNDS", "10"))
+
+# ── 规划与子 agent ────────────────────────────────────────────────
+# TODO_WRITE_ENABLED：是否把 todo_write 绑给模型（见 agent_tools）。关掉后 ANSWER_NOTE
+#   里的规划段也一并收起——否则会教模型去用一个不存在的工具。
+# SUB_AGENT_ENABLED：是否绑定 task 与编译子图。它同时是最坏代价的兜底闸：一次父轮最多
+#   MAX_TOOL_ROUNDS 个子任务，每个子任务自己又有 MAX_TOOL_ROUNDS 轮，理论上限是平方级；
+#   跑飞了就把它关掉，父 agent 退回「自己干活」的老路径，其余功能不受影响。
+TODO_WRITE_ENABLED = os.getenv("TODO_WRITE_ENABLED", "1") == "1"
+SUB_AGENT_ENABLED = os.getenv("SUB_AGENT_ENABLED", "1") == "1"
 
 # ── 跨轮上下文回带限长 ────────────────────────────────────────────
 # prepare_context 逐轮重建历史时按原生消息还原（见 workflow._native_turn）：

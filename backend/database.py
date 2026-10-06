@@ -538,6 +538,11 @@ def list_sessions() -> list:
                 # 压缩不改 is_active，所以被压掉的轮次仍计入（它们确实是发生过的一轮），
                 # min(id) 也仍指向最初的提问 → 标题不会因压缩而漂移。
                 ConversationHistory.is_summary == 0,
+                # 排除子 agent 会话。子会话 id 是「父id#tool_call_id」（见 workflow.
+                # _sub_session_id），它确实要落库、也要能从 /history 按 id 取到——但那是
+                # 父对话里一张折叠卡的内容，不是一条独立对话，摆进侧边栏会让用户看到一堆
+                # 自己从没发起过的会话。'#' 是这里唯一的判据，父会话 id 是 UUID，不含它。
+                ~ConversationHistory.session_id.contains("#"),
             )
             .group_by(ConversationHistory.session_id)
             .order_by(func.max(ConversationHistory.created_at).desc())

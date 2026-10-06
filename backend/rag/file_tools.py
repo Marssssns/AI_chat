@@ -84,6 +84,9 @@ logger = logging.getLogger(__name__)
 WRITE_FILE_TOOL_NAME = "write_file"
 # 追加写工具名。与上面同理：workflow 按它做 trace 正文截断、并把它排除出 file_refs。
 APPEND_FILE_TOOL_NAME = "append_file"
+# 删文件工具名。与上面同理：workflow 组装子 agent 的工具表时要按它排除——本工具内部
+# 用 interrupt() 挂起等人工审批，而审批只作用于父会话的 thread，子 agent 拿不到答复。
+DELETE_FILE_TOOL_NAME = "delete_file"
 
 # 主进程 read_file 解码用的「隐藏」原始 MCP read_file 工具。
 # 由 workflow.build_workflow 在异步启动阶段经 set_mcp_read_file_tool 注入；
