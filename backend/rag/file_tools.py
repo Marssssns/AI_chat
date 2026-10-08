@@ -60,14 +60,18 @@ import logging
 import os
 import shutil
 import subprocess
+from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
 from langchain_core.tools import tool
+from langgraph.prebuilt import ToolRuntime
 from langgraph.types import interrupt
 
+from backend.agent_identity import large_read_gate
 from backend.config import (
     READ_FILE_FULL_MAX_CHARS,
+    READ_FILE_PARENT_MAX_CHARS,
     READ_FILE_PREVIEW_CHARS,
     WRITE_ALLOWED_SUFFIX_SET,
     WRITE_MAX_CHARS,
@@ -581,24 +585,47 @@ async def read_file_full(
     file_path: str,
     sheet_name: Optional[str] = None,
     page_range: Optional[str] = None,
+    confirm_large: bool = False,
+    runtime: ToolRuntime = None,
 ) -> str:
     """
     param: file_path - 要读取的本地文件的路径字符串
            sheet_name - 可选，Excel 工作表名称
            page_range - 可选，PDF 页码范围（如 "1-3"；读大部头 PDF 用它缩小范围）
+           confirm_large - 可选，默认 false。只有在你确实需要「逐字全文」（要引用具体
+                          数值 / 编码 / 格式）时才传 true——见下面「注意」第 2 条
     做什么的: 读取本地 Excel/PDF/PPT/Word/文本类（.md/.markdown/.txt/.log/.csv/.json/.yaml/.yml）
               文件的「完整正文」，内容会整段进入上下文，
               你可以直接引用文件里任意位置的细节，无需再做检索。不写入任何存储。
     大致流程与解释:
         1. 调用注入的原始 MCP read_file 工具解码取全文（子进程解码，主进程不引入解析库）
-        2. 原样返回全文（仅当 READ_FILE_FULL_MAX_CHARS > 0 且超长时才截断并附标记）
-    注意: 正文会显著占用上下文——先用 read_file_preview 看预览确认相关再调用本工具；
-          文件很大时可传 page_range / sheet_name 只取需要的部分
-    return: 文件完整正文（可能因上限截断）或错误提示
+        2. 超长时先过父 agent 闸门（见下），再按 READ_FILE_FULL_MAX_CHARS 兜底截断
+    注意: 1. 正文会显著占用上下文——先用 read_file_preview 看预览确认相关再调用本工具；
+             文件很大时可传 page_range / sheet_name 只取需要的部分。
+          2. **正文超过上限时本工具不会返回内容，只回一行警告**——这是刻意的：大内容
+             应该派子 agent 去读、只把结论带回来。要走这条路用 task 工具；
+             确实需要逐字全文时，才传 confirm_large=true 重调一次。
+    return: 文件完整正文（可能因上限截断）、劝退警告或错误提示
     """
     content = await _read_via_mcp(file_path, sheet_name, page_range)
     if is_file_read_error(content):
         return content
+
+    # 父 agent 闸门（必须在截断之前判）：超大内容整份不给，改派子 agent 去读。
+    # 子 agent 不受此限——子图里没有 task，它没法再往下派，挡它等于这趟委派白费。
+    # 窄读（传了 sheet_name / page_range）天然是切片，直接放行。
+    gate = large_read_gate(
+        runtime,
+        size=len(content),
+        limit=READ_FILE_PARENT_MAX_CHARS,
+        target=file_path,
+        unit="字",
+        narrowed=bool(sheet_name or page_range),
+        confirmed=confirm_large,
+    )
+    if gate is not None:
+        return gate
+
     if READ_FILE_FULL_MAX_CHARS > 0 and len(content) > READ_FILE_FULL_MAX_CHARS:
         return (
             content[:READ_FILE_FULL_MAX_CHARS]
@@ -609,6 +636,125 @@ async def read_file_full(
             + " 字；剩余部分可传 page_range / sheet_name 分批读取）"
         )
     return content
+
+
+# list_files 报告里最多列出多少条。名录本身可能极长（一个目录几万个文件），无上限地吐给
+# 模型恰好违背这个工具存在的意义——它的全部价值就是「一次拿全，而且便宜」。超出只报总数，
+# 要取全可分目录、或传 suffix 收窄。设得远高于日常目录规模，正常用不会碰到。
+LIST_FILES_SHOW_MAX = 1000
+
+
+def _format_size(num_bytes: int) -> str:
+    """把一个字节数变成给人看的大小。只用于报告，不参与任何判断。"""
+    if num_bytes < 1024:
+        return f"{num_bytes} B"
+    if num_bytes < 1024 * 1024:
+        return f"{num_bytes / 1024:.1f} KB"
+    return f"{num_bytes / 1024 / 1024:.1f} MB"
+
+
+def _parse_suffixes(suffix) -> Optional[set[str]]:
+    """把模型给的后缀串解析成「小写、带点」的集合；返回 None 表示不限（列出全部）。
+
+    容忍三种写法：带点的 ".md"、不带的 "md"、以及逗号分隔的 ".md,.txt"。
+    写 "*" / "all" / 空串 一律当作「不限」——比当成「一个都不匹配」友好得多，
+    后者会得到一份空清单，看起来像目录里没文件。
+    """
+    if suffix is None:
+        return None
+    if isinstance(suffix, (list, tuple, set)):
+        parts = [str(s) for s in suffix]
+    else:
+        parts = str(suffix).split(",")
+
+    out: set[str] = set()
+    for part in parts:
+        token = part.strip().lower()
+        if not token:
+            continue
+        if token in {"*", ".*", "all", "全部", "所有"}:
+            return None
+        out.add(token if token.startswith(".") else "." + token)
+    return out or None
+
+
+@tool
+async def list_files(
+    dir_path: str,
+    suffix: Optional[str] = None,
+    recursive: bool = False,
+) -> str:
+    """
+    param: dir_path - 目录的**绝对路径**（如 C:\\Users\\me\\Desktop\\output）
+           suffix - 可选，只看这些后缀，多个用逗号分隔（如 ".md,.txt"）；不给 = 列出全部。
+                    不区分大小写，带不带点都行（"md" 与 ".md" 等价）
+           recursive - 可选，默认 false（只看这一层）；true 则连子目录一起
+    做什么的: 列出目录里符合后缀的文件名，并给出**总数**。想知道「这个目录里到底有些什么
+              文件」时用这个——比挨个 get_file_info 快得多，也不必像 search_documents 那样
+              先猜关键字、再靠内容反推。
+    大致流程与解释:
+        1. 校验 dir_path 是绝对路径（各工具对相对路径的基准不一致，故一律要求给全）
+        2. 按 recursive 取这一层 / 递归取文件，用后缀过滤——**只 stat，不读正文**，所以很快
+        3. 按文件名排序后汇报：总数 + 每项的名字、大小、修改时间
+    注意: 只给名字和大小，**不含任何正文**——要看内容再另行调用 read_file_preview。
+          文件极多时只列前若干条，总数照常报。
+    return: 文件清单（总数 + 每项名字/大小/修改时间），或 "Error: " 开头的错误说明
+    """
+    raw = str(dir_path or "").strip()
+    if not raw:
+        return "Error: 未提供 dir_path，请给出目录的绝对路径（如 C:\\Users\\me\\Desktop\\output）"
+
+    base = Path(raw).expanduser()
+    if not base.is_absolute():
+        return (
+            f"Error: dir_path 必须是绝对路径（收到：{raw}）。"
+            "相对路径在不同工具里的解析基准不一致，故一律要求给全路径。"
+        )
+    if not base.exists():
+        return f"Error: 目录不存在：{base}"
+    if not base.is_dir():
+        return f"Error: 不是目录：{base}"
+
+    wanted = _parse_suffixes(suffix)
+
+    try:
+        walker = base.rglob("*") if recursive else base.iterdir()
+        files: list[Path] = []
+        for entry in walker:
+            try:
+                if not entry.is_file():
+                    continue
+            except OSError:          # 断链 / 权限问题：跳过这一个，不拖垮整份清单
+                continue
+            if wanted is not None and entry.suffix.lower() not in wanted:
+                continue
+            files.append(entry)
+    except OSError as exc:
+        return f"Error: 读取目录失败：{base}（{exc}）"
+
+    files.sort(key=lambda f: str(f.name).lower())
+
+    label = "全部文件" if wanted is None else "/".join(sorted(wanted))
+    scope = "递归子目录" if recursive else "仅这一层"
+    head = f"📁 {base}\n🔎 后缀：{label}（{scope}）\n🧮 共 {len(files)} 个文件\n"
+    if not files:
+        return head + "\n（没有符合条件的文件。确认后缀有没有写错，或改用 recursive=true。）"
+
+    lines: list[str] = []
+    for i, path in enumerate(files[:LIST_FILES_SHOW_MAX], 1):
+        try:
+            stat = path.stat()
+            size = _format_size(stat.st_size)
+            mtime = datetime.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d %H:%M")
+        except OSError:
+            size, mtime = "?", "?"
+        name = str(path.relative_to(base)) if recursive else path.name
+        lines.append(f"{i}. {name}  （{size}，{mtime}）")
+
+    body = head + "\n" + "\n".join(lines)
+    if len(files) > len(lines):
+        body += f"\n……另有 {len(files) - len(lines)} 个未列出（本报告只列前 {LIST_FILES_SHOW_MAX} 个）。"
+    return body
 
 
 # 旧 RAG 版读文件工具：代码完整保留，当前**不绑定给模型**（见 workflow.build_workflow 注释）。

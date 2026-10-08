@@ -159,6 +159,39 @@
     .session-item .s-title { flex: 1; overflow: hidden; text-overflow: ellipsis; }
     .session-item .s-time { flex-shrink: 0; font-size: 11px; color: var(--text-muted); }
     .session-item.active .s-time { color: var(--accent); }
+
+    /* 行内动作（改名 / 删除）：平时不占位，悬停时顶掉时间戳露出来。
+       占位式（opacity 0）比 display 切换少一次重排，但会让每行右侧永远空一块；
+       时间戳与它互换位置，切换的是 display —— 行宽因此只在悬停瞬间微调，可以接受。 */
+    .session-item .s-actions { display: none; flex-shrink: 0; gap: 2px; }
+    .session-item:hover .s-actions { display: inline-flex; }
+    .session-item:hover .s-time { display: none; }
+    .session-item .s-action {
+      border: none;
+      background: transparent;
+      color: var(--text-muted);
+      font-size: 13px;
+      line-height: 1;
+      padding: 3px 4px;
+      border-radius: 6px;
+      cursor: pointer;
+      transition: background .15s ease, color .15s ease;
+    }
+    .session-item .s-action:hover { background: rgba(201, 130, 46, .18); color: var(--accent); }
+    .session-item .s-action.del:hover { background: rgba(200, 70, 60, .16); color: #c8463c; }
+
+    /* 改名输入框：就地替换标题 span，尺寸跟标题一致，别让整行跳动 */
+    .session-item .s-rename-input {
+      flex: 1;
+      min-width: 0;
+      font: inherit;
+      color: var(--text);
+      background: #fff;
+      border: 1px solid var(--accent);
+      border-radius: 6px;
+      padding: 2px 6px;
+      outline: none;
+    }
     .session-empty {
       padding: 16px 12px;
       font-size: 13px;
@@ -1305,11 +1338,15 @@
       return t ? t.slice(0, TITLE_MAX_CHARS) : "新对话";
     }
 
-    // 把某会话提到列表最前（不存在则插入）
+    // 把某会话提到列表最前（不存在则插入）。
+    // title 只在**新建条目**时生效，已存在的会话绝不改写标题：这个函数每次发送都会被
+    // 调到（见 ensureSessionForSend 的调用点），按「传了标题就覆盖」写的话，第二句话
+    // 就会把标题冲成第二句的开头——用户改的名字更是发一条消息就没。
+    // 标题的正经来源只有两个：新建时按首轮提问派生，以及 initSessions 拿服务端（含自定义名）覆盖。
     function touchSession(sid, title) {
       const idx = sessions.findIndex((s) => s.id === sid);
-      const entry = idx >= 0 ? sessions[idx] : { id: sid, title: "新对话", updatedAt: 0 };
-      if (title) entry.title = title;
+      const entry =
+        idx >= 0 ? sessions[idx] : { id: sid, title: title || "新对话", updatedAt: 0 };
       entry.updatedAt = Date.now();
       if (idx >= 0) sessions.splice(idx, 1);
       sessions.unshift(entry);
@@ -1346,9 +1383,134 @@
         tm.textContent = relTime(s.updatedAt);
         item.appendChild(t);
         item.appendChild(tm);
+
+        // 行内动作：两个按钮都要 stopPropagation，否则点击会先冒泡到 item，
+        // 触发 switchSession 把会话切走（改名变成切会话，删除变成边切边删）。
+        const actions = document.createElement("span");
+        actions.className = "s-actions";
+        actions.appendChild(sessionActionBtn("✎", "重命名", false, () => {
+          startRenameSession(s.id, item, t);
+        }));
+        actions.appendChild(sessionActionBtn("🗑", "删除会话", true, () => {
+          deleteSession(s.id);
+        }));
+        item.appendChild(actions);
+
         item.addEventListener("click", () => switchSession(s.id));
         sessionListEl.appendChild(item);
       }
+    }
+
+    // 建一个会话行内动作按钮。onClick 里这个按钮就在 item 内部，点击必冒泡到 item 的
+    // 监听器，所以这里统一替调用方把冒泡掐掉，省得每个回调都记得写一遍。
+    function sessionActionBtn(glyph, label, isDelete, onClick) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "s-action" + (isDelete ? " del" : "");
+      btn.textContent = glyph;
+      btn.title = label;
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        onClick();
+      });
+      return btn;
+    }
+
+    // 就地改名：把标题 span 换成输入框，Enter / 失焦提交，Esc 取消。
+    // 不弹 prompt()——它会阻塞整个页面脚本（生成中连 SSE 都读不了），观感也突兀。
+    function startRenameSession(sid, item, titleEl) {
+      if (item.querySelector(".s-rename-input")) return;   // 已经在改了这一行
+      const input = document.createElement("input");
+      input.className = "s-rename-input";
+      input.maxLength = 60;              // 与后端 SESSION_NAME_MAX_CHARS 对齐
+      input.value = titleEl.textContent;
+      item.replaceChild(input, titleEl);
+      input.focus();
+      input.select();
+
+      let settled = false;               // blur 与 Enter 会连着来，只认第一次
+      const finish = async (commit) => {
+        if (settled) return;
+        settled = true;
+        const next = input.value.trim();
+        if (commit && next && next !== titleEl.textContent) {
+          await renameSession(sid, next);
+        }
+        renderSessionList();             // 整列重画，输入框随之消失
+      };
+      // 点进输入框不该切会话（input 在 item 内，click 会冒泡上去）
+      input.addEventListener("click", (e) => e.stopPropagation());
+      input.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") { e.preventDefault(); finish(true); }
+        else if (e.key === "Escape") { e.preventDefault(); finish(false); }
+      });
+      input.addEventListener("blur", () => finish(true));
+    }
+
+    // 提交改名：本地先改（交互即时），再写服务端；服务端失败只提示，不回滚本地——
+    // 用户看得见自己改的名字，刷新后服务端若无此行会回落到派生标题，比当场回滚更易解释。
+    async function renameSession(sid, title) {
+      const entry = sessions.find((s) => s.id === sid);
+      if (entry) {
+        entry.title = title;
+        saveSessionsMeta();
+      }
+      try {
+        const resp = await fetch(
+          API_BASE_URL + "/sessions/" + encodeURIComponent(sid),
+          {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ title: title }),
+          }
+        );
+        if (!resp.ok) {
+          const detail = await resp.json().catch(() => null);
+          throw new Error((detail && detail.detail) || ("HTTP " + resp.status));
+        }
+      } catch (e) {
+        alert("改名没能存到服务端（后端可能没启动）：" + e.message);
+      }
+    }
+
+    // 删除会话：后端把该会话（含子会话）的历史行软删（is_active 置 0），
+    // 本地同步摘掉侧边栏条目与该会话的消息快照。
+    async function deleteSession(sid) {
+      if (activeAbort) return;           // 生成中不删（后端也会拒绝，别让它白跑一趟）
+      const entry = sessions.find((s) => s.id === sid);
+      const name = (entry && entry.title) || sid;
+      if (!confirm("删除会话「" + name + "」？\n\n聊天记录会从侧边栏消失；库里的行保留，只是标记为已废除。")) {
+        return;
+      }
+      try {
+        const resp = await fetch(
+          API_BASE_URL + "/sessions/" + encodeURIComponent(sid),
+          { method: "DELETE" }
+        );
+        if (!resp.ok) {
+          const detail = await resp.json().catch(() => null);
+          throw new Error((detail && detail.detail) || ("HTTP " + resp.status));
+        }
+      } catch (e) {
+        // 服务端没删掉就不动本地列表：否则刷新一下条目又回来了，看着像删除失败后又诈尸
+        alert("删除失败：" + e.message);
+        return;
+      }
+
+      try { localStorage.removeItem(LOG_KEY_PREFIX + sid); } catch (e) { /* 静默忽略 */ }
+      sessions = sessions.filter((s) => s.id !== sid);
+
+      if (currentSessionId === sid) {
+        // 删的是当前会话：清干净后回到空白新会话。currentSessionId 先置 null，
+        // 免得 newChat 里那次 saveHistory 把刚清掉的会话又写回本地。
+        currentSessionId = null;
+        chatLog = [];
+        messagesEl.innerHTML = "";
+        newChat();
+        return;
+      }
+      saveSessionsMeta();
+      renderSessionList();
     }
 
     // 开始一个空白新会话：不立刻进侧边栏（懒创建），发首条消息时才建条目，

@@ -6,6 +6,9 @@
                                    ——廉价探针，模型据此判断这页是否相关、要不要取全文。
     fetch_rendered_full(@tool)     同一份内容取完整版，ToolMessage 原样整段注入上下文，
                                    上限由 WEB_FETCH_FULL_MAX_CHARS 兜底（0 = 不限）。
+                                   另有父 agent 闸门：整页超过 WEB_FETCH_PARENT_MAX_CHARS
+                                   时不返回正文，只回一行「请派子 agent 去读」的警告
+                                   （见 backend/agent_identity）。子 agent 不受此限。
 
 **为什么需要它**：有相当一部分页面 HTTP 返回 200，HTML 里却只有一个空的挂载点
 （`<div id="root"></div>`），正文全靠浏览器执行 JS、请求接口之后再渲染进 DOM。
@@ -56,12 +59,15 @@ from typing import NamedTuple, Optional
 from urllib.parse import urlparse
 
 from langchain_core.tools import tool
+from langgraph.prebuilt import ToolRuntime
 
+from backend.agent_identity import large_read_gate
 from backend.config import (
     AGENT_BROWSER_BIN,
     AGENT_BROWSER_CHROMIUM,
     WEB_FETCH_FULL_MAX_CHARS,
     WEB_FETCH_INCLUDE_THINKING,
+    WEB_FETCH_PARENT_MAX_CHARS,
     WEB_FETCH_PREVIEW_CHARS,
     WEB_FETCH_SWEEP_BATCH,
     WEB_FETCH_SWEEP_TIMEOUT_SEC,
@@ -786,19 +792,43 @@ async def fetch_rendered_preview(url: str) -> str:
 
 
 @tool
-async def fetch_rendered_full(url: str) -> str:
+async def fetch_rendered_full(
+    url: str,
+    confirm_large: bool = False,
+    runtime: ToolRuntime = None,
+) -> str:
     """
     param: url - 要抓取的网页地址，必须是完整的 http/https 链接
+           confirm_large - 可选，默认 false。只有在你确实需要「逐字全文」（要引用具体
+                          数值 / 措辞）时才传 true——见下面「注意」第 2 条
     做什么的: 和 fetch_rendered_preview 是同一份内容，区别只在**给全**：完整正文原样返回，
               不再截断（上限由 WEB_FETCH_FULL_MAX_CHARS 兜底，默认 0 = 不限）。
     大致流程与解释: 与 fetch_rendered_preview 完全一致（重新抓一遍），只是不截断。
-    注意: 正文可能非常长——长对话页动辄几十万字，会整段进上下文，**确认这页相关之后再调**。
-          已经调过 preview 且内容无关的页面不要再调这个。
-    return: 抓到的完整正文，或 "Error: " 开头的错误说明
+    注意: 1. 正文可能非常长——长对话页动辄几十万字，会整段进上下文，**确认这页相关之后再调**。
+             已经调过 preview 且内容无关的页面不要再调这个。
+          2. **正文超过上限时本工具不会返回内容，只回一行警告**——这是刻意的：大内容应该
+             派子 agent 去读、只把结论带回来。要走这条路用 task 工具；
+             确实需要逐字全文时，才传 confirm_large=true 重调一次。
+    return: 抓到的完整正文、劝退警告，或 "Error: " 开头的错误说明
     """
     text = await _render_page(url)
     if text.startswith("Error:"):
         return text
+
+    # 父 agent 闸门（在截断之前判）：整页过大就不给正文，改派子 agent 去读。
+    # 子 agent 不受此限——子图里没有 task，挡它等于这趟委派白费。
+    # 网页没有「窄读」参数，故 narrowed 恒为 False，唯一豁免是 confirm_large。
+    gate = large_read_gate(
+        runtime,
+        size=len(text),
+        limit=WEB_FETCH_PARENT_MAX_CHARS,
+        target=url,
+        unit="字",
+        confirmed=confirm_large,
+    )
+    if gate is not None:
+        return gate
+
     if WEB_FETCH_FULL_MAX_CHARS > 0 and len(text) > WEB_FETCH_FULL_MAX_CHARS:
         return (
             f"（正文共 {len(text)} 字，超出上限，已截断到 {WEB_FETCH_FULL_MAX_CHARS} 字）\n\n"

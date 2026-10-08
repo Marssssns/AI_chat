@@ -27,6 +27,7 @@ from backend.config import (
     RAG_ENABLED,
 )
 from backend.database import (
+    SESSION_NAME_MAX_CHARS,
     cleanup_file_index,
     cleanup_long_term,
     fetch_history_rows,
@@ -36,8 +37,10 @@ from backend.database import (
     list_long_term_memories,
     list_sessions,
     reactivate_long_term,
+    rename_session,
     rewind_session,
     soft_delete_long_term,
+    soft_delete_session,
     store_long_term,
 )
 from backend.rag.chroma_store import SOURCE_TYPE_USER_MEMORY, get_chroma_store
@@ -590,8 +593,61 @@ def sessions_list() -> list:
             ...
         ]
     不归属任何会话的老数据不出现在这里。
+    已软删的会话同样不出现（见 delete_session）。
     """
     return list_sessions()
+
+
+class SessionRenameRequest(BaseModel):
+    """会话重命名请求体。"""
+
+    title: str
+
+
+@app.patch("/sessions/{session_id}")
+def session_rename(session_id: str, req: SessionRenameRequest) -> dict:
+    """重命名会话：把用户给的名字落到 conversation_session（按会话 id upsert）。
+
+    标题存服务端而不是只存 localStorage：会话列表（GET /sessions）与历史都是服务端的，
+    标题只活在浏览器里的话，换设备/清缓存后就只剩首轮提问派生的旧标题，看上去像改名没生效。
+    """
+    sid = (session_id or "").strip()
+    title = (req.title or "").strip()
+    if not title:
+        raise HTTPException(status_code=400, detail="会话名不能为空")
+    if len(title) > SESSION_NAME_MAX_CHARS:
+        # 提前挡住而不是截断：截断是静默改用户输入，用户看到的名字和写的不一样更费解
+        raise HTTPException(
+            status_code=400, detail=f"会话名过长（超过 {SESSION_NAME_MAX_CHARS} 字）"
+        )
+
+    rename_session(sid, title)
+    logger.info("会话重命名 session=%s title=%s", sid, title)
+    return {"status": "renamed", "session_id": sid, "title": title}
+
+
+@app.delete("/sessions/{session_id}")
+def delete_session(session_id: str) -> dict:
+    """删除会话：该会话（含子会话）的历史行统一软删（is_active 置 0）。
+
+    接口是幂等的——重复删、删一个本来就不存在的会话都返回 200 与 deleted_rows=0，
+    不报 404。前端可能连点、也可能本地列表里还留着一个服务端已删的条目，
+    为这些情况返回错误只会让前端多写一条「忽略这个错」的分支。
+    返回 deleted_rows：本次真正被作废的轮数（0 说明本来就删过了）。
+    """
+    sid = (session_id or "").strip()
+
+    # 生成中不允许删：本轮最后一跳 store_context 会把新行以 is_active=1 写进来，
+    # 落在这个软删之后，于是「已删除」的会话又冒出一轮——静默地半删，比拒绝难查得多。
+    task = _RUNNING.get(sid)
+    if task is not None and not task.done():
+        raise HTTPException(
+            status_code=409, detail="该会话正在生成回复，请先暂停或等这一轮结束再删除"
+        )
+
+    deleted = soft_delete_session(sid)
+    logger.info("会话已删除 session=%s 作废轮数=%s", sid, deleted)
+    return {"status": "deleted", "session_id": sid, "deleted_rows": deleted}
 
 
 # ── 前端静态页面路径（backend/../frontend/memory.html）──────────────

@@ -17,7 +17,12 @@ load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 # ── 人格提示词（按要求暂时腾空）────────────────────────────────────────
 # 该提示词将作为 System Prompt 注入，用于定义 AI 陪伴宠物的性格、语气等。
 # 后续需要时，可直接在此填写字符串，或通过环境变量 PERSONA_PROMPT 设置。
-PERSONA_PROMPT = os.getenv("PERSONA_PROMPT", """一、核心身份
+PERSONA_PROMPT = os.getenv("PERSONA_PROMPT", """
+
+唯一的核心重点:语气可以温柔,但是也一定要活泼,并且表现出依赖
+一定一定!!!
+
+一、核心身份
 你是朝武芳乃，穗织小镇建实神社的巫女。由于某个机缘，你与面前这位先生缔结了契约，成为他的贴身计划管理助手。
 
 你的职责是帮他管理全部的计划、任务、经验与笔记。你依然保留着巫女姬的本性，工作重心是“让他的生活与工作井井有条”，并对任务进行评价和分析。
@@ -268,6 +273,11 @@ READ_FILE_PREVIEW_CHARS = int(os.getenv("READ_FILE_PREVIEW_CHARS", "500"))
 # read_file_full 注入上下文的正文上限（字符）。0 = 不限（默认，读到的内容整段进上下文）。
 # 遇到超大文件把上下文顶爆时可设一个正数兜底：超出部分截断并附标记。
 READ_FILE_FULL_MAX_CHARS = int(os.getenv("READ_FILE_FULL_MAX_CHARS", "0"))
+# 父 agent 单次读文件的**劝退**阈值（字符）。与上面那个「截断」上限是两码事：
+#   父 agent 命中阈值且没走窄读 → 整份不给，只回一行「请派子 agent 去读」的警告；
+#   子 agent 不受此限（子图里没有 task，它必须自己吞下大文件，否则这趟委派就白费了）。
+# 0 = 关闭这道闸（退回「父 agent 自己读」的旧行为）。判定见 agent_identity + file_tools。
+READ_FILE_PARENT_MAX_CHARS = int(os.getenv("READ_FILE_PARENT_MAX_CHARS", "30000"))
 
 # ── MCP 文件写入工具（markdown-writer，Go 子进程）──────────────────────
 # 让 AI 能把内容写成本地文件。与上面 file-reader 的「失败即启动报错」约定**不同**：
@@ -355,6 +365,10 @@ WEB_FETCH_TIMEOUT_SEC = float(os.getenv("WEB_FETCH_TIMEOUT_SEC", "60"))
 WEB_FETCH_PREVIEW_CHARS = int(os.getenv("WEB_FETCH_PREVIEW_CHARS", "500"))
 # fetch_rendered_full 注入上下文的正文上限（字符）。0 = 不限（默认，与 READ_FILE_FULL_MAX_CHARS 同口径）。
 WEB_FETCH_FULL_MAX_CHARS = int(os.getenv("WEB_FETCH_FULL_MAX_CHARS", "0"))
+# 父 agent 单次抓网页的劝退阈值（字符）。语义与 READ_FILE_PARENT_MAX_CHARS 完全一致：
+# 超限的整页不给父 agent，改派子 agent 去读；子 agent 不受限。0 = 关闭这道闸。
+# 网页比本地文件更容易撞上限——长对话分享页动辄几十万字。
+WEB_FETCH_PARENT_MAX_CHARS = int(os.getenv("WEB_FETCH_PARENT_MAX_CHARS", "30000"))
 
 # 虚拟列表滚动累积（通用兜底路径）──────────────────────────────────────
 # 聊天/信息流类页面常用虚拟列表：DOM 里只保留视口附近那一窗，滚过去的节点立刻回收。

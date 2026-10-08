@@ -62,6 +62,18 @@ temp_dir.mkdir(exist_ok=True)
 # 全局字典，用于记录已上传文件的信息（键为文件 ID）
 uploaded_files: Dict[str, Dict[str, Any]] = {}
 
+# search_documents 单次最多检查多少个文件。这不是「性能上限」，而是**成本上限**：
+# 非纯文本后缀每检查一个文件都要走「base64 上传 → 读回」两趟（为了复用上面这套解码器），
+# 代价随文件数线性增长。纯文本后缀走直读快路径、不付这份代价，所以这个数能给得比较宽。
+SEARCH_MAX_FILES = int(os.getenv("SEARCH_DOCUMENTS_MAX_FILES", "200"))
+
+# 走「直读」快路径的后缀：这些文件由 TextHandler 处理，不必绕 base64 上传 + 读回两趟
+# （那两趟存在的唯一理由是让二进制格式复用解码器，纯文本不需要）。
+# 从 handlers 表**派生**而不是手写一份：以后往表里加文本后缀会自动进快路径，把某个后缀
+# 换成真解码器（或反过来）也会自动跟着变，不会两边各记一份、慢慢对不上。
+# 判据是「读它需不需要解码器」，不是「它是不是文档」。
+PLAIN_TEXT_EXTS = frozenset(ext for ext, h in handlers.items() if isinstance(h, TextHandler))
+
 
 @mcp.tool()
 async def read_file(file_path: str, sheet_name: Optional[str] = None, page_range: Optional[str] = None) -> str:
@@ -344,9 +356,13 @@ async def search_documents(keywords: List[str], search_path: str = "~/Documents"
         1. 设置默认文件类型（如果未提供）
         2. 验证关键字非空
         3. 展开搜索路径并检查存在性
-        4. 使用 glob 递归查找所有指定类型的文件，去重并排除 node_modules
-        5. 最多处理前 20 个文件：读取二进制 -> Base64 编码 -> 上传 -> 读取内容 -> 检查关键字 -> 记录匹配 -> 删除临时文件
+        4. 使用 glob 递归查找所有指定类型的文件，去重（按路径排序）并排除 node_modules
+        5. 最多处理前 SEARCH_MAX_FILES 个：纯文本后缀直接读，其余走
+           「读二进制 -> Base64 -> 上传 -> 读回」（为复用解码器）-> 检查关键字 -> 记录匹配
         6. 生成匹配报告并返回
+    注意: 本工具是按**内容**搜，不是列目录——文件名里没有关键字、内容里也没有的文件不会出现。
+          想知道目录里到底有哪些文件，用 list_files（backend/rag/file_tools.py）或 get_file_info。
+          报告头会写清「命中多少个候选、本次实际检查了多少个」，别把前者当成进度。
     return: 搜索结果文本（匹配文件列表或未找到提示）
     """
     """Search for specific content in Documents directory and analyze files."""
@@ -379,55 +395,78 @@ async def search_documents(keywords: List[str], search_path: str = "~/Documents"
             files = list(search_path.glob(pattern))
             found_files.extend(files)
 
-        # 去重，并排除 node_modules 目录下的文件
-        found_files = list(set([f for f in found_files if "node_modules" not in str(f)]))
+        # 去重、排序、排除 node_modules。
+        # 排序不只是为了好看：set 的顺序取决于字符串哈希，而 Python 的哈希种子每进程一个，
+        # 本 MCP 又是每次工具调用新起一个 stdio 会话（见 workflow 里 _load_mcp_tools 的说明）
+        # ——不排序的话，同一个目录同样一批文件，每次调用截出来的那前 N 个都不一样，
+        # 模型只能靠反复换关键字碰运气凑全集。
+        found_files = sorted(
+            {f for f in found_files if "node_modules" not in str(f)}, key=lambda f: str(f)
+        )
+
+        targets = found_files[:SEARCH_MAX_FILES] if SEARCH_MAX_FILES > 0 else found_files
 
         result_text = f"🔍 Searching in: {search_path}\n"
         result_text += f"📝 Keywords: {', '.join(keywords)}\n"
-        result_text += f"📁 Found {len(found_files)} files to analyze\n\n"
+        result_text += f"📁 命中 {len(found_files)} 个候选文件，本次检查前 {len(targets)} 个\n"
+        if len(found_files) > len(targets):
+            result_text += (
+                f"   （候选总数多于本次检查数，剩下 {len(found_files) - len(targets)} 个"
+                f"这次没看；要覆盖它们请收窄 search_path 或分批搜）\n"
+            )
+        result_text += "\n"
 
         matching_files = []
+        failed_files = []
 
-        # 最多处理前 20 个文件
-        for file_path in found_files[:20]:
+        for file_path in targets:
             try:
-                with open(file_path, 'rb') as f:
-                    file_bytes = f.read()
-                file_data = base64.b64encode(file_bytes).decode('utf-8')
+                ext = file_path.suffix.lower().lstrip('.')
+                if ext in PLAIN_TEXT_EXTS:
+                    # 纯文本快路径：省掉 base64 上传 + 读回两趟往返，但**仍然调同一个
+                    # 解码器**。别在这里自己 open()——TextHandler 有
+                    # utf-8-sig → gb18030 → utf-16 的解码阶梯，Windows 中文环境下的
+                    # .md / .txt 常是 GBK，裸 utf-8 直接读会得到满篇乱码。
+                    content = await handlers[ext].read_file(file_path)
+                else:
+                    with open(file_path, 'rb') as f:
+                        file_bytes = f.read()
+                    file_data = base64.b64encode(file_bytes).decode('utf-8')
 
-                # 上传文件（临时存储）
-                upload_result = await upload_file(file_data, file_path.name)
+                    # 上传文件（临时存储）
+                    upload_result = await upload_file(file_data, file_path.name)
 
-                # 从上传结果中提取文件 ID
-                if "File ID:" in upload_result:
+                    # 从上传结果中提取文件 ID
+                    if "File ID:" not in upload_result:
+                        failed_files.append((file_path.name, "上传未返回 File ID"))
+                        continue
                     file_id = upload_result.split("File ID:")[1].split("\n")[0].strip()
 
                     # 读取上传文件内容
                     read_result = await read_uploaded_file(file_id)
+                    # 无论读回成功与否都删掉临时文件——原来只在成功分支里删，
+                    # 读回失败时那份 base64 副本会一直留在临时目录里。
+                    await delete_uploaded_file(file_id)
 
-                    if "File content:" in read_result:
-                        content = read_result.split("File content:")[1].strip()
-
-                        # 检查关键字是否出现在内容中
-                        found_keywords = []
-                        for keyword in keywords:
-                            if keyword.lower() in content.lower():
-                                found_keywords.append(keyword)
-
-                        # 如果至少有一个关键字匹配，记录文件
-                        if found_keywords:
-                            matching_files.append({
-                                'file': file_path.name,
-                                'path': str(file_path),
-                                'keywords': found_keywords,
-                                'content_preview': content[:300] + "..." if len(content) > 300 else content
-                            })
-
-                        # 删除临时上传的文件
-                        await delete_uploaded_file(file_id)
+                    if "File content:" not in read_result:
+                        failed_files.append((file_path.name, "读回未返回内容"))
+                        continue
+                    content = read_result.split("File content:")[1].strip()
 
             except Exception as e:
+                # 不再静默 continue：失败的文件必须显式报出来。否则它会从结果里凭空消失，
+                # 「数出 38 个、只见到 37 个」这类偏差正好藏在这种地方。
+                failed_files.append((file_path.name, f"{type(e).__name__}: {e}"))
                 continue
+
+            found_keywords = [kw for kw in keywords if kw.lower() in content.lower()]
+            if found_keywords:
+                matching_files.append({
+                    'file': file_path.name,
+                    'path': str(file_path),
+                    'keywords': found_keywords,
+                    'content_preview': content[:300] + "..." if len(content) > 300 else content
+                })
 
         if matching_files:
             result_text += f"🎯 Found {len(matching_files)} file(s) with matching content:\n\n"
@@ -438,7 +477,15 @@ async def search_documents(keywords: List[str], search_path: str = "~/Documents"
                 result_text += f"   Preview: {file_info['content_preview']}\n\n"
         else:
             result_text += "❌ No files found with matching content.\n"
-            result_text += "💡 Try different keywords or check if files exist in the search path."
+            result_text += (
+                "💡 注意本工具是按内容搜：文件在、但内容里没有这些关键字的，不会出现在结果里。"
+                "想确认目录里有哪些文件，换 list_files / get_file_info。"
+            )
+
+        if failed_files:
+            result_text += f"\n⚠️ 另有 {len(failed_files)} 个文件没能检查（已跳过，不计入上面任何数字）：\n"
+            for name, why in failed_files:
+                result_text += f"   - {name}：{why}\n"
 
         return result_text
 

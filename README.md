@@ -13,7 +13,7 @@ project/
 ├── backend/
 │   ├── main.py            # FastAPI 入口：/chat、/memory、/store-memory 等路由
 │   ├── workflow.py        # LangGraph 工作流（带 retrieve_memory 工具调用的循环）
-│   ├── database.py        # SQLAlchemy ORM 模型与数据访问（对话 + long_term_memory）
+│   ├── database.py        # SQLAlchemy ORM 模型与数据访问（对话历史 + 会话名 + 长期记忆 + 文件索引）
 │   ├── config.py          # 配置（人格提示词、API Key、DB、RAG、模型下载端点）
 │   └── rag/               # RAG 子包
 │       ├── chunker.py     # SemanticChunker 语义分块器（bge-small-zh-v1.5）
@@ -122,6 +122,20 @@ AI 会按需调用 `retrieve_memory` 工具检索长期记忆并在回答中引�
 `/chat/pause` 只取消图任务、本轮不落库，**因此不能续跑**（真正的可续暂停需要 LangGraph
 checkpointer 持久化图状态，代价远大于收益）；被暂停的一轮会推 `paused` + `done` 正常收尾，
 前端不会挂到心跳超时。
+
+**会话管理** —— 侧边栏列表、改名、删除：
+
+| 接口 | 作用 |
+|---|---|
+| `GET /sessions` | 会话列表（按最近活跃倒序）。标题 = 用户改过的名，没改过才是首轮提问的截断 |
+| `PATCH /sessions/{session_id}` | 重命名 `{title}`（≤60 字，空/超长返回 400），按会话 id upsert |
+| `DELETE /sessions/{session_id}` | 删除会话：历史行（含子 agent 子会话）`is_active` 置 0 |
+
+会话名存在独立表 **`conversation_session`**（`session_id` 主键 + `title`），因为会话本身是
+`conversation_history` 按 `session_id` 聚合出来的，聚合给不出「用户起的名字」。删除是**软删**：
+只把该会话全部历史行的 `is_active` 置 0，行留在库里可审计，同时从上下文组装、`/history`、
+`/sessions` 三处一起消失。生成中不允许删除（返回 409）——否则本轮会在此之后落库，留下
+一个「删了却又多出一轮」的半删状态。
 
 ## 工作流说明
 

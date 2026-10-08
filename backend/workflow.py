@@ -133,6 +133,7 @@ from backend.rag.file_tools import (
     handle_read_file_result,
     is_file_read_error,
     is_mcp_read_ready,
+    list_files,
     read_file,            # 旧 RAG 版读文件工具：代码保留、当前不绑定（见 build_workflow）
     read_file_full,
     read_file_preview,
@@ -1420,6 +1421,11 @@ def make_task_tool(sub_graph):
               小事自己查更快。**后面还要反复引用的正文不要委派**——需要逐字核对细节的内容
               （编码、格式、具体数值）自己读；委派出去的是「取一份结论回来」，不是把事实
               来源扔掉。每次调用都是一个全新的执行者，它不会记得你上一次派过谁。
+              **例外（这条由工具强制，不是建议）**：内容超过上限时，read_file_full /
+              fetch_rendered_full **根本不会把正文交给你**，只回一行让你派子 agent 的警告。
+              那种情况下委派是唯一路径，反复重调那两个工具不会有任何变化。确实需要逐字
+              全文时，让那个工具带 confirm_large=true 再调一次；文件是 PDF / Excel 的，
+              也可以改用 page_range / sheet_name 分批窄读。
         return: 子 agent 交回的结论文本；它失败时返回一段错误说明，你可以据此改写 prompt
                 再派一次，或者干脆自己动手
         """
@@ -1488,6 +1494,14 @@ def make_task_tool(sub_graph):
                 {"sub_session_id": None},
             )
         logger.info("子任务完成 session=%s，结论 %d 字", sub_session, len(answer))
+        # 只有落库成功才把子会话 id 交给父：前端拿它去 /history 拉折叠块的内容，指向一个
+        # 没写成的会话只会永远显示「这一轮没有留下子会话记录」。落库失败时如实给 None——
+        # 本次调用在实时视图里仍有折叠块（按 call_id 挂），刷新后消失，比留一个拉不到内容的
+        # 空壳诚实。注意 None 是本工具既有的失败路径值（上面两处 return 同款），前端已按
+        # `if (e.sub_session_id && slot)` 判空处理，不新增契约。
+        if result.get("stored_id") is None:
+            logger.warning("子任务结论未落库，本次不带 sub_session_id session=%s", sub_session)
+            return answer, {"sub_session_id": None}
         return answer, {"sub_session_id": sub_session}
 
     return task
@@ -1505,7 +1519,12 @@ def route_after_think(state: ChatState) -> str:
     return "store"
 
 
-def store_context(state: ChatState, config: RunnableConfig) -> dict:
+def store_context(
+    state: ChatState,
+    config: RunnableConfig,
+    *,
+    best_effort: bool = False,
+) -> dict:
     """节点四：本轮（用户输入 + 最终答案 + 过程记录 trace）一次写入数据库。
 
     assistant_message 只存最终答案；思考与工具有序记录存 process_trace（JSON），
@@ -1517,17 +1536,37 @@ def store_context(state: ChatState, config: RunnableConfig) -> dict:
     老代码 fetch_history（拍平 user/assistant）不再被本工作流使用——跨轮上下文由
     prepare_context 走 fetch_context_rows 重建（它按压缩状态过滤）。
     本轮同时打上 session_id，使后续同会话的 prepare_context 能取回它。
+
+    best_effort：子图专用开关（父图不传，见 _build_sub_graph 的注册处）。为 True 时落库
+    失败只记日志、不抛出——**子 agent 的结论是经 state 直接回给父的，落库只是前端折叠块的
+    留痕，不该成为结论的必经之路**。1406 那次事故里子 agent 其实已经干完了活（产出 6000
+    字提纯），却因为这条留痕失败（子会话 id 69 字 > VARCHAR(64)）异常穿出 ainvoke，被 task
+    的 except 兜成「子任务执行失败」——父 agent 拿到的是错误串，不是那份结论。
+    父图刻意不开这个开关：父轮落库失败必须如实报错，「存下了没有」不能撒谎——done /
+    paused 事件要带 stored_id 回前端，「修改 / 重新生成」按它锚定行（database.rewind_session）。
     """
     trace = state.get("trace") or []
-    stored_id = store_conversation(
-        state["user_message"],
-        state.get("ai_response", ""),
-        process_trace=trace or None,
-        session_id=state.get("session_id"),
-        think_content=_trace_think_text(trace),
-        tool_output=_trace_tool_text(trace),
-        file_refs=_trace_file_refs(trace),
-    )
+    try:
+        stored_id = store_conversation(
+            state["user_message"],
+            state.get("ai_response", ""),
+            process_trace=trace or None,
+            session_id=state.get("session_id"),
+            think_content=_trace_think_text(trace),
+            tool_output=_trace_tool_text(trace),
+            file_refs=_trace_file_refs(trace),
+        )
+    except Exception:
+        if not best_effort:
+            raise
+        # 用 logger.exception 而不是 warning：完整堆栈要留在日志里，否则事后无法区分
+        # 「这一轮为什么没有折叠块」和「子 agent 为什么没落库」。
+        # SessionLocal 是上下文管理器，commit 抛错时会关会话并回滚，连接池不留毒连接。
+        logger.exception(
+            "本轮落库失败，只丢过程记录（结论不受影响）session=%s",
+            state.get("session_id"),
+        )
+        stored_id = None
     # 把本轮的库内 id 交给下游：/chat/stream 的 done 事件要带它回前端，前端据此把
     # 「修改 / 重新生成」按钮锚定到具体行（回退接口按 id 定位，见 database.rewind_session）。
     # 同一份结果同时投进端点的信箱：取消可能恰好落在这次写库之后，此时图任务的最终 state
@@ -2051,7 +2090,10 @@ def _build_sub_graph(sub_tools: list):
     graph.add_node("prepare_context", functools.partial(prepare_context, role="sub"))
     graph.add_node("think_node", think_node)
     graph.add_node("tools_node", tools_node)
-    graph.add_node("store_context", store_context)
+    # 子图的落库是**尽力而为**：子 agent 的结论经 state 直接回给父，落库只服务前端折叠块。
+    # 用 partial 把开关冻在节点上，与上一行的 role="sub" 同一手法、同一理由——这是装配期
+    # 决定的事，不是运行期数据，进 state 只会多一个「某处忘了设」的机会。
+    graph.add_node("store_context", functools.partial(store_context, best_effort=True))
     graph.add_node("check_compression", check_compression)
 
     graph.set_entry_point("prepare_context")
@@ -2098,6 +2140,12 @@ async def build_workflow():
         tools += [read_file_preview, read_file_full]
     else:
         logger.info("MCP 文件读取已关闭（MCP_FILE_READER_ENABLED=0），仅保留检索工具")
+
+    # 列目录工具：纯本地枚举（只 stat，不读正文），不依赖任何 MCP，故特意放在上面那个
+    # if 之外——MCP 关了它也该在。它是「看清一个目录里有什么」的原语：没有它，模型只能
+    # 靠 search_documents 猜关键字、再按内容反推目录内容，一个 38 文件的目录能耗掉
+    # 30 多次调用（2026-10-07 那次长任务就是这么烧的）。
+    tools += [list_files]
 
     if MCP_MARKDOWN_WRITER_ENABLED:
         # 只有隐藏写入器注入成功才绑定写工具：绑定一个必然报错的工具会白烧一轮

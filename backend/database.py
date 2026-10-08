@@ -7,7 +7,7 @@
 import hashlib
 from datetime import datetime, timedelta
 
-from sqlalchemy import JSON, BigInteger, Column, DateTime, Float, Integer, String, Text, create_engine, inspect, text, tuple_
+from sqlalchemy import JSON, BigInteger, Column, DateTime, Float, Integer, String, Text, create_engine, inspect, or_, text, tuple_
 from sqlalchemy.dialects.mysql import LONGTEXT, MEDIUMTEXT, TINYINT
 from sqlalchemy.orm import declarative_base, sessionmaker
 from sqlalchemy.sql import func
@@ -30,6 +30,22 @@ Base = declarative_base()
 # 侧边栏会话标题取该会话首轮用户输入的前 N 个字符（超出加省略号）。
 SESSION_TITLE_MAX_CHARS = 30
 
+# 会话 id 列宽。取值依据是它的实际组成——「父会话 id + '#' + tool_call_id」
+# （见 workflow._sub_session_id）：父 id 是 32 位 hex 或前端传入的 36 字符 UUID，
+# tool_call_id 由模型侧生成、长度没有契约（实测 32）。最坏 36 + 1 + 64 = 101，
+# 取 200 留一倍余量。utf8mb4 下索引键 200×4 = 800 字节，远低于 InnoDB 3072 上限；
+# VARCHAR 只按实际长度存储与索引，声明得宽不会多占空间，所以这份余量是白送的。
+# 旧值 64 是子 agent 上线之前定的，只够装父会话 id —— 69 字的子会话 id 撞上去报
+# 1406 Data too long，整份子 agent 结论被丢弃（加宽见 _ensure_conversation_history_widened，
+# 结论不再受落库牵连见 workflow.store_context 的 best_effort）。
+SESSION_ID_MAX_CHARS = 200
+
+# 用户自定义会话名的长度上限（conversation_session.title）。
+# 与 SESSION_TITLE_MAX_CHARS 不是一回事：那个是**派生标题**的截断长度（30），只影响
+# 侧边栏显示；这个是用户手动改名时真正存进库的容量。名称本身不参与任何唯一约束或
+# 索引，60 字纯属「够用且不会撑爆侧边栏」的选择——前端列表本来就靠 CSS 省略号收尾。
+SESSION_NAME_MAX_CHARS = 60
+
 
 class ConversationHistory(Base):
     """对话历史表 conversation_history。"""
@@ -41,11 +57,19 @@ class ConversationHistory(Base):
     # 会话维度：同一会话的历史才进同一份 LLM 上下文（见 fetch_history_rows）。
     # NULL 表示不归属任何会话（多会话上线前的历史数据），静默隔离、不回填。
     session_id = Column(
-        String(64), nullable=True, index=True,
+        String(SESSION_ID_MAX_CHARS), nullable=True, index=True,
         comment="会话 ID（NULL=老数据，不归属任何会话）",
     )
-    user_message = Column(Text, comment="用户输入")
-    assistant_message = Column(Text, comment="AI 回复（最终答案）")
+    # 正文两列用 MEDIUMTEXT 而不是裸 Text：MySQL 的 TEXT 上限是 65535 **字节**，
+    # 而 utf8mb4 下一个中文字约 3 字节 —— 也就是约 2.1 万字就到顶。长回复、或模型把
+    # read_file_full 的全文当答案写回来，都会撞上 1406 Data too long（与 session_id
+    # 那次同一类）。口径与下方 think_content / tool_output 统一。
+    user_message = Column(
+        Text().with_variant(MEDIUMTEXT, "mysql"), comment="用户输入",
+    )
+    assistant_message = Column(
+        Text().with_variant(MEDIUMTEXT, "mysql"), comment="AI 回复（最终答案）",
+    )
     # 该轮有序过程记录（思考/工具调用/工具结果），供前端刷新还原 + 跨轮工具结果回带；
     # assistant_message 仍只存最终答案，思考与工具只进此列。
     process_trace = Column(JSON, nullable=True, comment="本轮过程记录（JSON 数组，见 workflow.trace）")
@@ -82,6 +106,43 @@ class ConversationHistory(Base):
     )
     created_at = Column(DateTime, nullable=False, server_default=func.now(), comment="入库时间")
     updated_at = Column(DateTime, nullable=False, server_default=func.now(), onupdate=func.now(), comment="更新时间")
+
+
+class ConversationSession(Base):
+    """会话元数据表 conversation_session：把「会话名」和「会话 id」绑在一起。
+
+    会话本身没有独立表——一条会话存不存在，由 conversation_history 按 session_id
+    聚合而来（见 list_sessions），这样「有历史才算有会话」不需要额外维护。但**会话名**
+    恰恰是这个聚合给不出来的：聚合只能拿首轮提问当标题，用户一改名就没有落脚点——改在
+    localStorage 里的话，换设备/清缓存就丢，服务端也仍会按旧的首轮提问回填标题。
+    故单开这张表，只存聚合做不到的那件事：这个会话有没有被用户命名过、名字是什么。
+
+    session_id 直接当主键、不另设自增 id：整张表的查询方式只有「按会话 id 取/写标题」
+    一种，主键即查询键，省掉一条额外的唯一索引，也天然保证一个会话至多一行——重命名
+    因此退化成一次幂等 upsert，不用管并发插入。
+
+    is_active 只是记账（1=使用，0=已删除），**不参与 list_sessions 的过滤**：那边认的是
+    conversation_history.is_active，因为「这个会话还活着吗」的真相在历史行上（软删就是
+    把该会话所有历史行置 0，见 soft_delete_session）。这里跟着置 0，是为了让「已删除」
+    本身也留痕可查——将来要做「回收站/恢复」时，标题还在。
+    """
+
+    __tablename__ = "conversation_session"
+
+    session_id = Column(
+        String(SESSION_ID_MAX_CHARS), primary_key=True,
+        comment="会话 ID（与 conversation_history.session_id 同域）",
+    )
+    title = Column(
+        String(SESSION_NAME_MAX_CHARS), nullable=False,
+        comment="用户自定义的会话名",
+    )
+    is_active = Column(TINYINT, nullable=False, default=1, comment="是否使用（1=使用，0=已删除）")
+    created_at = Column(DateTime, nullable=False, server_default=func.now(), comment="建行时间")
+    updated_at = Column(
+        DateTime, nullable=False, server_default=func.now(), onupdate=func.now(),
+        comment="最后改名时间",
+    )
 
 
 class LongTermMemory(Base):
@@ -178,7 +239,7 @@ def _ensure_session_id_column() -> None:
             conn.execute(
                 text(
                     "ALTER TABLE conversation_history "
-                    "ADD COLUMN session_id VARCHAR(64) NULL "
+                    f"ADD COLUMN session_id VARCHAR({SESSION_ID_MAX_CHARS}) NULL "
                     "COMMENT '会话 ID（NULL=老数据，不归属任何会话）'"
                 )
             )
@@ -243,12 +304,77 @@ def _ensure_conversation_history_columns() -> None:
             conn.execute(text(f"ALTER TABLE conversation_history {ddl}"))
 
 
+# TEXT 系的容量等级（tinytext 255 字节 → longtext 4GB）。用来判断「这一列够不够宽」。
+_TEXT_RANK = {"tinytext": 0, "text": 1, "mediumtext": 2, "longtext": 3}
+
+# 正文列要升到的等级（依据见模型里 user_message 的注释）。
+_WANT_MEDIUMTEXT = _TEXT_RANK["mediumtext"]
+
+
+def _ensure_conversation_history_widened() -> None:
+    """把 conversation_history 里「比模型定义窄」的列加宽（幂等）。
+
+    与补列（_ensure_*）同一套路——先查再执行、可反复启动——但判据不同：补列问「有没有」，
+    这里问「够不够宽」。两件事必须分开判断，混在一起就会把「列已存在」当成「已就绪」，
+    1406 事故正是如此：session_id 一直是 VARCHAR(64)，子 agent 的命名（父id#tool_call_id）
+    需要更宽，而没有任何一条路径会去改 64 —— create_all 从不改已有列，
+    补列逻辑只在缺列时动手。
+
+    判据走 information_schema 而不是 inspector.get_columns()：VARCHAR 的字符长度与
+    TEXT 系的容量落在 CHARACTER_MAXIMUM_LENGTH 同一个字段上（64 / 65535 / 16777215），
+    一个数字就能覆盖两种比较，不必去猜 inspector 返回的 SQLAlchemy 类型类名。
+    只加宽、从不收窄——收窄只会截断或报错，没有任何收益。无语句可发时直接返回，
+    之后的每次启动都在这里秒过。
+    """
+    if "conversation_history" not in inspect(engine).get_table_names():
+        return  # 新库：create_all 已按模型定义建好
+
+    with engine.connect() as conn:
+        rows = conn.execute(
+            text(
+                "SELECT COLUMN_NAME, DATA_TYPE, CHARACTER_MAXIMUM_LENGTH "
+                "FROM information_schema.COLUMNS "
+                "WHERE TABLE_SCHEMA = DATABASE() "
+                "AND TABLE_NAME = 'conversation_history'"
+            )
+        ).fetchall()
+    kinds = {r[0]: str(r[1] or "").lower() for r in rows}
+    lengths = {r[0]: r[2] for r in rows}
+
+    stmts: list[str] = []
+    # 会话 id：子会话 id 是「父id#tool_call_id」，旧列宽 64 装不下（见 SESSION_ID_MAX_CHARS）。
+    # 改列宽不影响建在该列上的 ix_conversation_history_session_id —— MODIFY 只重定义列本身，
+    # 不像 DROP COLUMN + ADD COLUMN 那样把索引一起带走。
+    if kinds.get("session_id") == "varchar" and (lengths.get("session_id") or 0) < SESSION_ID_MAX_CHARS:
+        stmts.append(
+            "ALTER TABLE conversation_history "
+            f"MODIFY COLUMN session_id VARCHAR({SESSION_ID_MAX_CHARS}) NULL "
+            "COMMENT '会话 ID（NULL=老数据，不归属任何会话）'"
+        )
+    # 正文两列：TEXT(65535 字节) 对中文只有约 2.1 万字，升到 MEDIUMTEXT。
+    # MODIFY 会用给出的定义整体替换原列（注释也一起替换），所以注释必须原样带上。
+    for name, comment in (("user_message", "用户输入"), ("assistant_message", "AI 回复（最终答案）")):
+        kind = kinds.get(name, "")
+        if kind in _TEXT_RANK and _TEXT_RANK[kind] < _WANT_MEDIUMTEXT:
+            stmts.append(
+                "ALTER TABLE conversation_history "
+                f"MODIFY COLUMN {name} MEDIUMTEXT NULL COMMENT '{comment}'"
+            )
+
+    if not stmts:
+        return
+    with engine.begin() as conn:
+        for stmt in stmts:
+            conn.execute(text(stmt))
+
+
 def init_db() -> None:
     """建表（幂等）+ 已存在表的增量迁移。应用启动时调用一次。"""
     Base.metadata.create_all(bind=engine)
     _ensure_process_trace_column()
     _ensure_session_id_column()
     _ensure_conversation_history_columns()
+    _ensure_conversation_history_widened()  # 必须最后：它假定该有的列都已经存在
 
 
 def store_conversation(
@@ -509,6 +635,72 @@ def store_compaction(
         session.commit()
 
 
+def _like_prefix(session_id: str) -> str:
+    """把会话 id 转成「以它开头」的 LIKE 模式串（`<id>#%`），并转义通配符。
+
+    实际 id 是 UUID / 32 位 hex，不含 % _ \\ 三者，但这是要拼进 SQL 模式串的，
+    转义一次的成本是零；不转义就等于把 id 当模式用，哪天 id 生成方式一变（比如允许
+    用户自定义会话 id）这里就是注入面。配套的 escape="\\" 见 soft_delete_session。
+    """
+    escaped = session_id.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"{escaped}#%"
+
+
+def rename_session(session_id: str, title: str) -> None:
+    """设置会话的自定义名（upsert：没有就插一行，有就覆盖）。
+
+    幂等 upsert 而不是「先查再决定 insert/update」：session_id 是主键，一个会话至多
+    一行，两条分支合并成 get-or-create 就够了，不会撞唯一键。
+    顺手把 is_active 置回 1——给已删除的会话改名（理论上前端不会这么干）等于让它复活，
+    与其留下「元数据说删了、历史行还活着」的错位，不如让这一列跟历史行的口径一致。
+    """
+    with SessionLocal() as session:
+        row = session.get(ConversationSession, session_id)
+        if row is None:
+            session.add(
+                ConversationSession(session_id=session_id, title=title, is_active=1)
+            )
+        else:
+            row.title = title
+            row.is_active = 1
+        session.commit()
+
+
+def soft_delete_session(session_id: str) -> int:
+    """软删除整个会话：该会话（含其子会话）的所有历史行 is_active 置 0，返回作废行数。
+
+    「软删」即 is_active=0——与 rewind_session 同一个语义位（1=使用，0=废除），行本身
+    留在库里可审计。置 0 之后这些行会同时从三处消失：上下文组装（fetch_context_rows）、
+    /history、以及侧边栏聚合（list_sessions 只认 is_active=1），也就是「删除」在用户
+    眼里的全部含义。conversation_session 里那一行也跟着置 0（留痕，见该表注释）。
+
+    连子会话一起删：子会话 id 是「父id#tool_call_id」（见 workflow._sub_session_id），
+    它们不单独出现在侧边栏，但确实是这条对话的一部分（父对话里那些折叠的子 agent 卡片
+    就是它们）。只删父会话的话，这些行仍是 is_active=1，仍会被 prepare_context 读进
+    上下文——成了一段「用户以为删掉了、模型却还记得」的残留。
+    """
+    with SessionLocal() as session:
+        affected = (
+            session.query(ConversationHistory)
+            .filter(
+                ConversationHistory.is_active == 1,
+                or_(
+                    ConversationHistory.session_id == session_id,
+                    ConversationHistory.session_id.like(
+                        _like_prefix(session_id), escape="\\"
+                    ),
+                ),
+            )
+            .update({ConversationHistory.is_active: 0}, synchronize_session=False)
+        )
+        meta = session.get(ConversationSession, session_id)
+        if meta is not None:
+            meta.is_active = 0
+        session.commit()
+
+    return int(affected or 0)
+
+
 def list_sessions() -> list:
     """列出所有会话（session_id 非空的 is_active=1 行），按最近活跃倒序。
 
@@ -519,8 +711,11 @@ def list_sessions() -> list:
              "updated_at": "..." | None, "turn_count": int},
             ...
         ]
-    title 取该会话最早一轮的 user_message（截断 TITLE_MAX_CHARS，空则回退「新对话」）。
+    title 分两种来源：用户在 conversation_session 里改过名 → 用改的；没改过才取该会话
+    最早一轮的 user_message（截断 SESSION_TITLE_MAX_CHARS，空则回退「新对话」）。
     老数据（session_id IS NULL）不属于任何会话，因此不会出现在这里。
+
+    软删的会话自然不出现：它那些历史行的 is_active 已为 0，压根进不了下面的聚合。
     """
     with SessionLocal() as session:
         agg = (
@@ -556,13 +751,29 @@ def list_sessions() -> list:
             .filter(ConversationHistory.id.in_([r.first_id for r in agg]))
             .all()
         )
+        # 自定义会话名同样一次查完（一张表、一次 IN 查询）。没有对应的行 = 这个会话
+        # 没被改过名，标题仍需按首轮提问派生。
+        named_rows = (
+            session.query(ConversationSession.session_id, ConversationSession.title)
+            .filter(ConversationSession.session_id.in_([r.session_id for r in agg]))
+            .all()
+        )
     titles = {row.id: (row.user_message or "").strip() for row in title_rows}
+    custom_titles = {
+        row.session_id: (row.title or "").strip() for row in named_rows
+    }
 
     sessions = []
     for row in agg:
-        title = titles.get(row.first_id) or "新对话"
-        if len(title) > SESSION_TITLE_MAX_CHARS:
-            title = title[:SESSION_TITLE_MAX_CHARS] + "…"
+        # 改过名就用改的（原样，不再截断加省略号——那是给派生标题用的收尾，
+        # 用户自己写的名字截掉反而像 bug；长度上限已在入口按 SESSION_NAME_MAX_CHARS 卡住）。
+        custom = custom_titles.get(row.session_id)
+        if custom:
+            title = custom
+        else:
+            title = titles.get(row.first_id) or "新对话"
+            if len(title) > SESSION_TITLE_MAX_CHARS:
+                title = title[:SESSION_TITLE_MAX_CHARS] + "…"
         sessions.append(
             {
                 "session_id": row.session_id,
