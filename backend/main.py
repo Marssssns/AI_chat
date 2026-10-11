@@ -7,8 +7,10 @@
 import asyncio
 import hashlib
 import logging
+import os
 import re
 import secrets
+import subprocess
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -16,6 +18,7 @@ from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+from filelock import FileLock, Timeout
 from langgraph.types import Command
 from pydantic import BaseModel
 
@@ -33,6 +36,7 @@ from backend.database import (
     fetch_history_rows,
     fetch_turn_user_message,
     find_long_term_by_hash,
+    get_session_title,
     init_db,
     list_long_term_memories,
     list_sessions,
@@ -47,7 +51,7 @@ from backend.rag.chroma_store import SOURCE_TYPE_USER_MEMORY, get_chroma_store
 from backend.rag.chunker import get_chunker
 from backend.rag.embeddings import get_embedder
 from backend.sse import HEARTBEAT, sse_frame
-from backend.workflow import build_workflow, history_file_texts
+from backend.workflow import CHANNEL_WEB, build_workflow, history_file_texts
 
 logger = logging.getLogger(__name__)
 
@@ -81,6 +85,61 @@ def _preload_rag_models() -> None:
             logger.exception("RAG 模型预热失败：%s，将延迟到首次使用时加载", label)
 
 
+# ── AstrBot：后端启动时一并拉起（微信通道靠它收消息）───────────────────
+# 微信那边要靠 AstrBot 收消息再转给本后端，两个进程分开起很容易漏掉一个，所以这里顺手拉起来。
+#
+# **必须走带单实例锁的 run_astrbot.py，不能直接 Popen(main.py)**：本后端用 uvicorn --reload
+# 跑，每热重载一轮都会重跑一遍 lifespan；直接跑 main.py 会让 AstrBot 实例越堆越多，而多个
+# 实例抢同一个微信长轮询会重复回复。锁由 AstrBot 进程自己持有，所以这里的重复调用是幂等的。
+ASTRBOT_HOME = Path(__file__).resolve().parent.parent / "AstrBot"
+ASTRBOT_PYTHON = ASTRBOT_HOME / "AstrBot" / "venv" / "Scripts" / "python.exe"
+ASTRBOT_LAUNCHER = ASTRBOT_HOME / "run_astrbot.py"
+ASTRBOT_LOCK = ASTRBOT_HOME / ".astrbot_aichat.lock"
+
+
+def _start_astrbot() -> None:
+    """拉起 AstrBot（幂等）。所有「不启动」的出口都只记日志，绝不拖垮后端。
+
+    设 AICHAT_NO_ASTRBOT=1 可整体跳过——例如只想跑后端做接口测试、或想自己
+    单独开一个 AstrBot 窗口调试时。
+    """
+    if os.environ.get("AICHAT_NO_ASTRBOT") == "1":
+        logger.info("AICHAT_NO_ASTRBOT=1，跳过 AstrBot 启动")
+        return
+
+    missing = [p for p in (ASTRBOT_LAUNCHER, ASTRBOT_PYTHON) if not p.is_file()]
+    if missing:
+        logger.warning("未找到 AstrBot（缺 %s），跳过启动；微信通道将不可用", missing[0])
+        return
+
+    # 先探一次锁：已经在跑就别再开一个控制台，否则每轮热重载都会闪一个窗口出来。
+    # 探测完立刻释放，好让随后拉起的子进程自己去持有它。
+    # （探测与子进程真正拿锁之间有极小的空窗，最坏情况是两个实例同时起、其中一个拿不到
+    #   锁自行退出——真正的裁决者始终是子进程手里那把锁，这里只是省掉一次无谓的进程创建。）
+    probe = FileLock(str(ASTRBOT_LOCK))
+    try:
+        probe.acquire(timeout=0)
+    except Timeout:
+        logger.info("AstrBot 已在运行，跳过启动")
+        return
+    else:
+        # 只探不占：立刻放掉，让下面拉起的子进程自己去持有它。用 else 而不是 finally，
+        # 是因为 Timeout 时 acquire 已经回滚过状态，再 release 会抛 LockException。
+        probe.release()
+
+    try:
+        # CREATE_NEW_CONSOLE：给 AstrBot 一个独立窗口。这样它的日志不会和 uvicorn 的
+        # 混在一起，Ctrl+C 也能单独关它。非 Windows 上取不到这个常量，退回 0。
+        subprocess.Popen(
+            [str(ASTRBOT_PYTHON), str(ASTRBOT_LAUNCHER)],
+            cwd=str(ASTRBOT_HOME),
+            creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0),
+        )
+        logger.info("AstrBot 已拉起（独立窗口），微信通道稍后就绪")
+    except Exception:
+        logger.exception("启动 AstrBot 失败；微信通道将不可用")
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """应用启动时建表（幂等）、执行长期记忆清理，并异步编译 LangGraph 工作流。
@@ -89,6 +148,10 @@ async def lifespan(app: FastAPI):
     因此放到 lifespan 里构建一次，编译结果挂在 app.state.workflow 供请求复用。
     MCP 连接失败会在此抛出，导致应用启动失败（需求约定）。
     """
+    # 放在最前：AstrBot 要花几秒才连上微信，先把它甩出去，让它和下面的建表、工作流编译
+    # 并行跑。它是纯 fire-and-forget，不 await——AstrBot 起不来不该拖住后端。
+    _start_astrbot()
+
     init_db()
     if RAG_ENABLED:
         cleanup_long_term(days=RAG_CLEANUP_DAYS)
@@ -150,6 +213,9 @@ class ChatRequest(BaseModel):
     # 会话 ID。前端发起新会话时会带一个自己生成的；不带（或空串）则由后端随机生成，
     # 并通过响应 / SSE 的 session 事件回传，前端据此登记。
     session_id: str | None = None
+    # 渠道标识：网页前端不带（默认 web），微信插件带 "wechat"。它决定 head 里的渠道说明
+    # 与用哪一份输出约定（见 workflow.WECHAT_ANSWER_NOTE / _channel_block）。
+    channel: str | None = None
 
 
 def _resolve_session_id(raw: str | None) -> str:
@@ -219,7 +285,13 @@ async def _purge_thread(request: Request, session_id: str) -> None:
         logger.exception("清理检查点失败 session=%s", session_id)
 
 
-async def _stream_workflow(request: Request, session_id: str, message: str | None = None, resume=None):
+async def _stream_workflow(
+    request: Request,
+    session_id: str,
+    message: str | None = None,
+    resume=None,
+    channel: str = CHANNEL_WEB,
+):
     """SSE 流式跑一轮工作流：/chat/stream、/chat/edit、/chat/regenerate 共用。
 
     事件契约：session → thinking/tool_call/tool_result/message → done。
@@ -255,8 +327,15 @@ async def _stream_workflow(request: Request, session_id: str, message: str | Non
     result_box: dict = {}
     # thread_id 是 checkpointer 的硬要求（见 workflow.build_workflow），复用 session_id：
     # 一个会话就是一个图执行线程，interrupt 的挂起状态也挂在这个键上。
+    # channel 与它们同路：都是「每请求的元数据」，进 configurable 而不进 state
+    # （state 要可序列化，且节点间不需要共享它）。
     run_config = {
-        "configurable": {"emit": emit, "result": result_box, "thread_id": session_id}
+        "configurable": {
+            "emit": emit,
+            "result": result_box,
+            "thread_id": session_id,
+            "channel": channel,
+        }
     }
 
     # 本轮是否停在「等用户审批」。决定收尾时要不要保留 thread 与 _PENDING 登记。
@@ -375,7 +454,12 @@ async def chat_stream(req: ChatRequest, request: Request):
 
     事件契约与其余细节见 _stream_workflow。
     """
-    return await _stream_workflow(request, _resolve_session_id(req.session_id), req.message)
+    return await _stream_workflow(
+        request,
+        _resolve_session_id(req.session_id),
+        req.message,
+        channel=(req.channel or "").strip() or CHANNEL_WEB,
+    )
 
 
 class AnswerRequest(BaseModel):
@@ -407,6 +491,8 @@ async def chat_answer(req: AnswerRequest, request: Request):
             detail="没有待处理的审批（可能已处理过、已经刷新过页面，或服务重启过）",
         )
 
+    # 续跑按网页端走（channel 缺省）。当前只有网页端能提交审批——微信端那一侧不做
+    # 「回同意/拒绝」的回环，插件遇到审批只提示用户去网页端处理（见插件说明）。
     return await _stream_workflow(
         request,
         session_id,
@@ -602,14 +688,22 @@ class SessionRenameRequest(BaseModel):
     """会话重命名请求体。"""
 
     title: str
+    # 为真时只在**还没有名字**的会话上写（已有行就原样返回）。微信插件用它：
+    # 插件每个进程启动都要给 `wechat` 那条会话报一次名，普通 upsert 会把用户手动改的名
+    # 冲掉（「改过的名字又变了」的来源之一）。
+    only_if_unnamed: bool = False
 
 
 @app.patch("/sessions/{session_id}")
 def session_rename(session_id: str, req: SessionRenameRequest) -> dict:
-    """重命名会话：把用户给的名字落到 conversation_session（按会话 id upsert）。
+    """重命名会话：把名字落到 conversation_session（按会话 id upsert）。
 
     标题存服务端而不是只存 localStorage：会话列表（GET /sessions）与历史都是服务端的，
     标题只活在浏览器里的话，换设备/清缓存后就只剩首轮提问派生的旧标题，看上去像改名没生效。
+
+    only_if_unnamed 为真而该会话已有名字时，**不改也不报错**：返回 200 + renamed=false，
+    并回带库里实际生效的名字。调用方（插件）只把非 200 当失败，200 就不再重试——
+    报「已经有名字了」不该被当成错误。
     """
     sid = (session_id or "").strip()
     title = (req.title or "").strip()
@@ -621,9 +715,14 @@ def session_rename(session_id: str, req: SessionRenameRequest) -> dict:
             status_code=400, detail=f"会话名过长（超过 {SESSION_NAME_MAX_CHARS} 字）"
         )
 
-    rename_session(sid, title)
-    logger.info("会话重命名 session=%s title=%s", sid, title)
-    return {"status": "renamed", "session_id": sid, "title": title}
+    renamed = rename_session(sid, title, only_if_unnamed=req.only_if_unnamed)
+    if renamed:
+        logger.info("会话重命名 session=%s title=%s", sid, title)
+        return {"status": "renamed", "session_id": sid, "title": title, "renamed": True}
+
+    kept = get_session_title(sid) or title
+    logger.info("会话已有名字，跳过重命名 session=%s（保留「%s」）", sid, kept)
+    return {"status": "kept", "session_id": sid, "title": kept, "renamed": False}
 
 
 @app.delete("/sessions/{session_id}")

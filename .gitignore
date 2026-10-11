@@ -26,6 +26,7 @@ _ex_tools_probe.py
 _native_context_probe.py
 _todo_write_probe.py
 _sub_graph_probe.py
+_merge_probe.py
 test_main.http
 
 # 改大文件前留的整文件备份（如 backend/workflow.py.bak）。没有 git 之外的版本控制
@@ -42,3 +43,19 @@ ai_output/
 # vendor/open-websearch/ 的 package.json 与 package-lock.json 入库（等价于上面的 Go 源码，便于重建）；
 # node_modules/ 是本机 npm install 的产物，不入库，缺失时只降级不报错（见 workflow._load_web_search_tools）。
 vendor/open-websearch/node_modules/
+
+# ── AstrBot：整套发行版不入库，只收留我们自己写的那个插件 ──
+# AstrBot/ 是第三方发行版（含 535M venv、176M data、SQLite 库与微信 token），
+# 它物理待在 data/plugins/ 下才能被加载，所以只能连窝一起放进仓库；
+# 但真正需要版本管理的只有 data/plugins/fangnai_wechat/ 那四个文件。
+#
+# 下面每一层的「放行」都不能省：gitignore 的规矩是**父目录一旦被忽略，
+# 就无法再单独放行里面的文件**，所以要逐层把目录本身重新放行。
+/AstrBot/*
+!/AstrBot/AstrBot/
+/AstrBot/AstrBot/*
+!/AstrBot/AstrBot/data/
+/AstrBot/AstrBot/data/*
+!/AstrBot/AstrBot/data/plugins/
+/AstrBot/AstrBot/data/plugins/*
+!/AstrBot/AstrBot/data/plugins/fangnai_wechat/

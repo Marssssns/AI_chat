@@ -127,15 +127,19 @@ checkpointer 持久化图状态，代价远大于收益）；被暂停的一轮�
 
 | 接口 | 作用 |
 |---|---|
-| `GET /sessions` | 会话列表（按最近活跃倒序）。标题 = 用户改过的名，没改过才是首轮提问的截断 |
-| `PATCH /sessions/{session_id}` | 重命名 `{title}`（≤60 字，空/超长返回 400），按会话 id upsert |
+| `GET /sessions` | 会话列表（按最近活跃倒序）。标题 = 该会话定死的名字，还没定过的才现按首轮提问派生 |
+| `PATCH /sessions/{session_id}` | 命名 `{title}`（≤60 字，空/超长返回 400），按会话 id upsert；可选 `only_if_unnamed`（已有名字就原样保留，返回 200 + `renamed:false`） |
 | `DELETE /sessions/{session_id}` | 删除会话：历史行（含子 agent 子会话）`is_active` 置 0 |
 
 会话名存在独立表 **`conversation_session`**（`session_id` 主键 + `title`），因为会话本身是
-`conversation_history` 按 `session_id` 聚合出来的，聚合给不出「用户起的名字」。删除是**软删**：
-只把该会话全部历史行的 `is_active` 置 0，行留在库里可审计，同时从上下文组装、`/history`、
-`/sessions` 三处一起消失。生成中不允许删除（返回 409）——否则本轮会在此之后落库，留下
-一个「删了却又多出一轮」的半删状态。
+`conversation_history` 按 `session_id` 聚合出来的，聚合给不出「这个会话叫什么」。名字有**两条来路**：
+用户手动改（`PATCH`），或**首轮落库时定名**——`store_conversation` 写完第一轮就调
+`freeze_derived_title`，把该会话此刻显示的派生标题写死一行（`only_if_unnamed` 语义：已有行一律不动）。
+定死之后 `GET /sessions` 就认行、不再现算，于是「重新生成首轮」把该会话最早一轮作废
+（`rewind_session`）也不会让名字跟着变；微信插件报「微信」时带 `only_if_unnamed`，重启也不会覆盖
+用户手动改的名。删除是**软删**：只把该会话全部历史行的 `is_active` 置 0，行留在库里可审计，
+同时从上下文组装、`/history`、`/sessions` 三处一起消失。生成中不允许删除（返回 409）——否则本轮
+会在此之后落库，留下一个「删了却又多出一轮」的半删状态。
 
 ## 工作流说明
 

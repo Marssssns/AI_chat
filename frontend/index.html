@@ -660,13 +660,22 @@
     //   ai_chat_sessions_v1   {current:"<sid>", list:[{id,title,updatedAt}]}
     //   ai_chat_log_v1:<sid>  该会话的消息数组（结构同下面的 chatLog）
     // 会话列表以服务端 GET /sessions 为准，本地这份只用于即时渲染与离线兜底。
+    // 条目上的几个附加字段：
+    //   pending   true = 刚点「＋新会话」还没说过话的空占位（只活在本机，不写服务端）
+    //   unsynced  true = 手动改的名字还没写进服务端（下次打开会重试，见 initSessions）
     const SESSIONS_KEY = "ai_chat_sessions_v1";
     const LOG_KEY_PREFIX = "ai_chat_log_v1:";
     const COLLAPSE_KEY = "ai_chat_sidebar_collapsed";
-    const TITLE_MAX_CHARS = 20;   // 侧边栏新会话标题取首条用户输入的前 N 字
+    // 侧边栏新会话标题取首条用户输入的前 N 字（超出补省略号）。必须与后端
+    // database.SESSION_TITLE_MAX_CHARS 相同：首轮提问的名字由前端先显示、由服务端在
+    // 落库时定死（freeze_derived_title），差一个字用户就会看到刷新后名字变样。
+    const TITLE_MAX_CHARS = 30;
+    const UNTITLED = "新会话";    // 派生不出标题时的兜底名（与后端 _derive_title 一致）
+    // 「新会话(N)」的编号计数器（只在本机用）：见 nextPlaceholderTitle。
+    const SESSION_SEQ_KEY = "ai_chat_session_seq_v1";
 
     let currentSessionId = null;  // 当前会话 ID；null 表示尚未开始的空白新会话
-    let sessions = [];            // 侧边栏列表，元素 {id, title, updatedAt}
+    let sessions = [];            // 侧边栏列表，元素 {id, title, updatedAt, pending?, unsynced?}
 
     // ── 聊天历史：localStorage 本地快照(v2，带 trace) + 旧 v1 兼容 + MySQL(/history) 兜底 ──
     // 注：v2/v1 两个 key 是多会话上线前的单会话遗留格式，仅用于一次性迁移（见 migrateLegacyLog）。
@@ -1333,20 +1342,35 @@
       } catch (e) { /* 静默忽略 */ }
     }
 
+    // 首条输入派生成会话名。规则必须与后端 database._derive_title 逐字一致
+    // （压缩空白 + 前 TITLE_MAX_CHARS 字 + 省略号）：前端这份只是"发送时先显示"，
+    // 服务端随后落库时会把同一个名字定死，两边一致刷新时名字才不会跳。
     function titleOf(text) {
       const t = (text || "").trim().replace(/\s+/g, " ");
-      return t ? t.slice(0, TITLE_MAX_CHARS) : "新对话";
+      if (!t) return UNTITLED;
+      // 按码点切，不用 String.prototype.slice：slice 数的是 UTF-16 码元，
+      // emoji 这类代理对会被算成两个字，跟 Python 的 len()/切片对不上（差一个 emoji
+      // 就是刷新后名字变样）。Array.from 按码点迭代，口径与后端一致。
+      const chars = Array.from(t);
+      return chars.length > TITLE_MAX_CHARS ? chars.slice(0, TITLE_MAX_CHARS).join("") + "…" : t;
     }
 
-    // 把某会话提到列表最前（不存在则插入）。
-    // title 只在**新建条目**时生效，已存在的会话绝不改写标题：这个函数每次发送都会被
-    // 调到（见 ensureSessionForSend 的调用点），按「传了标题就覆盖」写的话，第二句话
-    // 就会把标题冲成第二句的开头——用户改的名字更是发一条消息就没。
-    // 标题的正经来源只有两个：新建时按首轮提问派生，以及 initSessions 拿服务端（含自定义名）覆盖。
-    function touchSession(sid, title) {
+    // 会话 id：优先 UUID，老浏览器退回时间戳 + 随机串。
+    function genSessionId() {
+      return window.crypto && crypto.randomUUID
+        ? crypto.randomUUID()
+        : "s" + Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
+    }
+
+    // 把某会话提到列表最前（不存在则插入一条）。
+    // **没有 title 参数是有意的**：名字的正经来源只有两个——新建占位时给的「新会话(N)」、
+    // 首轮发送时按提问派生，以及 initSessions 拿服务端那份覆盖。这个函数每次发送都会被
+    // 调到（见 ensureSessionForSend），一旦能传标题，第二句话就会把名字冲成第二句的开头，
+    // 用户改的名字更是发一条消息就没。参数拿掉之后「自动改名只发生在第一轮」成了结构性的，
+    // 而不是靠每个调用点自觉。
+    function touchSession(sid) {
       const idx = sessions.findIndex((s) => s.id === sid);
-      const entry =
-        idx >= 0 ? sessions[idx] : { id: sid, title: title || "新对话", updatedAt: 0 };
+      const entry = idx >= 0 ? sessions[idx] : { id: sid, title: UNTITLED, updatedAt: 0 };
       entry.updatedAt = Date.now();
       if (idx >= 0) sessions.splice(idx, 1);
       sessions.unshift(entry);
@@ -1447,12 +1471,19 @@
       input.addEventListener("blur", () => finish(true));
     }
 
-    // 提交改名：本地先改（交互即时），再写服务端；服务端失败只提示，不回滚本地——
-    // 用户看得见自己改的名字，刷新后服务端若无此行会回落到派生标题，比当场回滚更易解释。
-    async function renameSession(sid, title) {
+    // 提交改名：本地先改（交互即时），再写服务端；服务端失败**不回滚本地**——
+    // 用户看得见自己改的名字，比当场回滚更易解释。
+    // 失败时给条目打 unsynced：initSessions 下次会重试写入，并且不让服务端那份旧名字盖回来。
+    // 没有这一步的话，后端当时没起来时手改的名字会在下次刷新时悄悄变回去——那正是用户
+    // 报的「我改过它又变了」。
+    // opts.silent：不弹窗（自动重试走这条路）。
+    async function renameSession(sid, title, opts) {
+      const silent = !!(opts && opts.silent);
       const entry = sessions.find((s) => s.id === sid);
       if (entry) {
         entry.title = title;
+        entry.pending = false;   // 手改过名的空会话就是一条真会话了，不再当占位复用
+        entry.unsynced = true;   // 写进服务端之后才清掉
         saveSessionsMeta();
       }
       try {
@@ -1468,8 +1499,12 @@
           const detail = await resp.json().catch(() => null);
           throw new Error((detail && detail.detail) || ("HTTP " + resp.status));
         }
+        if (entry) {
+          entry.unsynced = false;
+          saveSessionsMeta();
+        }
       } catch (e) {
-        alert("改名没能存到服务端（后端可能没启动）：" + e.message);
+        if (!silent) alert("改名没能存到服务端（后端可能没启动）：" + e.message);
       }
     }
 
@@ -1482,19 +1517,22 @@
       if (!confirm("删除会话「" + name + "」？\n\n聊天记录会从侧边栏消失；库里的行保留，只是标记为已废除。")) {
         return;
       }
-      try {
-        const resp = await fetch(
-          API_BASE_URL + "/sessions/" + encodeURIComponent(sid),
-          { method: "DELETE" }
-        );
-        if (!resp.ok) {
-          const detail = await resp.json().catch(() => null);
-          throw new Error((detail && detail.detail) || ("HTTP " + resp.status));
+      // 空占位（刚点「＋新会话」还没说过话）服务端根本没有这条会话，不必白跑一趟 DELETE。
+      if (!(entry && entry.pending)) {
+        try {
+          const resp = await fetch(
+            API_BASE_URL + "/sessions/" + encodeURIComponent(sid),
+            { method: "DELETE" }
+          );
+          if (!resp.ok) {
+            const detail = await resp.json().catch(() => null);
+            throw new Error((detail && detail.detail) || ("HTTP " + resp.status));
+          }
+        } catch (e) {
+          // 服务端没删掉就不动本地列表：否则刷新一下条目又回来了，看着像删除失败后又诈尸
+          alert("删除失败：" + e.message);
+          return;
         }
-      } catch (e) {
-        // 服务端没删掉就不动本地列表：否则刷新一下条目又回来了，看着像删除失败后又诈尸
-        alert("删除失败：" + e.message);
-        return;
       }
 
       try { localStorage.removeItem(LOG_KEY_PREFIX + sid); } catch (e) { /* 静默忽略 */ }
@@ -1513,12 +1551,48 @@
       renderSessionList();
     }
 
-    // 开始一个空白新会话：不立刻进侧边栏（懒创建），发首条消息时才建条目，
-    // 避免连点「新会话」堆积一串空条目。
+    // 空占位的名字：新会话(N)。N 是**本机**单调递增的编号（存在 SESSION_SEQ_KEY 里），
+    // 而不是"当前有几个占位"：占位很快就会因为首轮定名或手动改名而不再是 新会话(n)，
+    // 编号跟着回退的话，用户改完名再点「＋新会话」又会看到一个「新会话(1)」，看起来像
+    // 复用了刚才那条。列表里现存的 新会话(n) 只当作兜底种子（编号键被清掉时用）。
+    function nextPlaceholderTitle() {
+      let max = 0;
+      try {
+        max = parseInt(localStorage.getItem(SESSION_SEQ_KEY) || "0", 10) || 0;
+      } catch (e) { /* 隐私模式：退回种子，只是编号可能重复 */ }
+      for (const s of sessions) {
+        const m = /^新会话\((\d+)\)$/.exec(s.title || "");
+        if (m) max = Math.max(max, parseInt(m[1], 10));
+      }
+      let n = max + 1;
+      while (sessions.some((s) => s.title === "新会话(" + n + ")")) n += 1;
+      try { localStorage.setItem(SESSION_SEQ_KEY, String(n)); } catch (e) { /* 静默忽略 */ }
+      return "新会话(" + n + ")";
+    }
+
+    // 开始一个空白新会话：**立刻**在侧边栏占一行「新会话(N)」并选中它——用户能看出自己
+    // 在哪条会话上，而不是面对一个没有归属的空白页。名字到此为止，发首条消息时再按提问
+    // 定一次名，此后不再自动改（服务端落库时也会把同一个名字定死，见 database.
+    // freeze_derived_title）。空占位只活在本机 localStorage，不写服务端：它没有任何
+    // 可同步的内容，"有历史才算有会话"这条口径因此不用动。
+    // 已经有一个没说过话的占位就复用它——连点「＋新会话」不该堆出一串空条目。
     function newChat() {
       if (activeAbort) return;   // 生成中不切换（见 setSending 注释）
       saveHistory();             // 离开前把上一个会话落盘（此时 currentSessionId 仍是旧的）
-      currentSessionId = null;
+
+      const pending = sessions.find((s) => s.pending);
+      if (pending) {
+        currentSessionId = pending.id;
+      } else {
+        currentSessionId = genSessionId();
+        sessions.unshift({
+          id: currentSessionId,
+          title: nextPlaceholderTitle(),
+          updatedAt: Date.now(),
+          pending: true,
+        });
+      }
+
       chatLog = [];
       messagesEl.innerHTML = "";
       saveSessionsMeta();
@@ -1544,15 +1618,27 @@
       scrollToBottom();
     }
 
-    // 首次发送时把当前会话登记进侧边栏（新会话的懒创建落点）
+    // 发送前的登记：保证 currentSessionId 有对应的侧边栏条目。
+    // 正常路径是 newChat 已经建好「新会话(N)」占位，这里只做两件事：
+    //   1. 占位条目 → 清掉 pending，按这条消息定名（这一轮是**唯一一次**自动命名）；
+    //   2. 把它提到列表最前（touchSession）。
+    // 不在这里写服务端：服务端会在这一轮落库时用同一套规则把同一个名字定死
+    // （database.freeze_derived_title），少一次请求就少一处可能失败的地方。
+    // currentSessionId 为空是异常路径（localStorage 被清之类），补一个条目即可。
     function ensureSessionForSend(firstText) {
-      if (!currentSessionId) {
-        currentSessionId =
-          (window.crypto && crypto.randomUUID)
-            ? crypto.randomUUID()
-            : "s" + Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
+      if (!currentSessionId) currentSessionId = genSessionId();
+      const entry = sessions.find((s) => s.id === currentSessionId);
+      if (!entry) {
+        sessions.push({
+          id: currentSessionId,
+          title: titleOf(firstText),
+          updatedAt: Date.now(),
+        });
+      } else if (entry.pending) {
+        entry.pending = false;
+        entry.title = titleOf(firstText);
       }
-      touchSession(currentSessionId, titleOf(firstText));
+      touchSession(currentSessionId);
       saveSessionsMeta();
       renderSessionList();
     }
@@ -1578,10 +1664,7 @@
       }
 
       if (legacyLog && legacyLog.length) {
-        const sid =
-          (window.crypto && crypto.randomUUID)
-            ? crypto.randomUUID()
-            : "s" + Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
+        const sid = genSessionId();
         const firstUser = legacyLog.find((m) => m && m.role === "user" && m.text);
         try {
           localStorage.setItem(LOG_KEY_PREFIX + sid, JSON.stringify(legacyLog));
@@ -1595,8 +1678,9 @@
       try { localStorage.setItem(MIGRATED_KEY, "1"); } catch (e) { /* 静默忽略 */ }
     }
 
-    // 启动：迁移老记录 → 拉服务端会话列表（补齐本地没有的，并刷新标题/时间）
-    // → 渲染侧边栏 → 载入当前会话。
+    // 启动：迁移老记录 → 拉服务端会话列表（补齐本地没有的、刷新标题/时间、补写没同步的
+    // 改名）→ 渲染侧边栏 → 载入当前会话。
+    // 服务端标题是权威的，唯一的例外是本地手改过但还没写进服务端的（unsynced）。
     async function initSessions() {
       loadSessionsMeta();
       migrateLegacyLog();
@@ -1611,12 +1695,19 @@
               const local = sessions.find((x) => x.id === s.session_id);
               const updatedAt = s.updated_at ? Date.parse(s.updated_at) : 0;
               if (local) {
-                local.title = s.title || local.title;        // 服务端标题更权威
+                if (local.unsynced) {
+                  // 上次手改的名字没能写进服务端（后端当时没起来）→ 在这里补写一次，
+                  // 并且**不让**服务端那份旧名字盖回来：手改的永远优先。就是这一步
+                  // 挡住了「改过的名字刷新后自己变回去」。
+                  renameSession(local.id, local.title, { silent: true });
+                } else {
+                  local.title = s.title || local.title;      // 服务端标题更权威
+                }
                 local.updatedAt = updatedAt || local.updatedAt;
               } else {
                 sessions.push({
                   id: s.session_id,
-                  title: s.title || "新对话",
+                  title: s.title || UNTITLED,
                   updatedAt,
                 });
               }

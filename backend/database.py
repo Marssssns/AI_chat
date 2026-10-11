@@ -5,6 +5,8 @@
 """
 
 import hashlib
+import logging
+import re
 from datetime import datetime, timedelta
 
 from sqlalchemy import JSON, BigInteger, Column, DateTime, Float, Integer, String, Text, create_engine, inspect, or_, text, tuple_
@@ -13,6 +15,8 @@ from sqlalchemy.orm import declarative_base, sessionmaker
 from sqlalchemy.sql import func
 
 from backend.config import DATABASE_URL
+
+logger = logging.getLogger(__name__)
 
 # ── 引擎与会话 ─────────────────────────────────────────────
 # pool_pre_ping：取连接前先 ping，避免 MySQL 空闲断连后报错
@@ -28,6 +32,8 @@ SessionLocal = sessionmaker(bind=engine, autocommit=False, autoflush=False)
 Base = declarative_base()
 
 # 侧边栏会话标题取该会话首轮用户输入的前 N 个字符（超出加省略号）。
+# 前端的 TITLE_MAX_CHARS 必须与它相同：首轮提问的名字由前端先显示、由服务端在落库时定死
+# （见 freeze_derived_title），差一个字用户就会看到名字在刷新后变样。
 SESSION_TITLE_MAX_CHARS = 30
 
 # 会话 id 列宽。取值依据是它的实际组成——「父会话 id + '#' + tool_call_id」
@@ -113,9 +119,11 @@ class ConversationSession(Base):
 
     会话本身没有独立表——一条会话存不存在，由 conversation_history 按 session_id
     聚合而来（见 list_sessions），这样「有历史才算有会话」不需要额外维护。但**会话名**
-    恰恰是这个聚合给不出来的：聚合只能拿首轮提问当标题，用户一改名就没有落脚点——改在
-    localStorage 里的话，换设备/清缓存就丢，服务端也仍会按旧的首轮提问回填标题。
-    故单开这张表，只存聚合做不到的那件事：这个会话有没有被用户命名过、名字是什么。
+    恰恰是这个聚合给不出来的：聚合只能拿首轮提问现算标题，于是名字没有落脚点——只在
+    localStorage 里的话，换设备/清缓存就丢；而现算的标题还会因为「重新生成首轮」把
+    min(id) 那一轮作废而变样。故单开这张表，存聚合做不到的那件事：**这个会话叫什么**。
+    有行 = 名字已定死（两条来路：用户手动改，或首轮落库时定名，见 freeze_derived_title），
+    list_sessions 认行不认现算。
 
     session_id 直接当主键、不另设自增 id：整张表的查询方式只有「按会话 id 取/写标题」
     一种，主键即查询键，省掉一条额外的唯一索引，也天然保证一个会话至多一行——重命名
@@ -135,7 +143,7 @@ class ConversationSession(Base):
     )
     title = Column(
         String(SESSION_NAME_MAX_CHARS), nullable=False,
-        comment="用户自定义的会话名",
+        comment="会话名（用户手动改的，或首轮落库时定死的派生名）",
     )
     is_active = Column(TINYINT, nullable=False, default=1, comment="是否使用（1=使用，0=已删除）")
     created_at = Column(DateTime, nullable=False, server_default=func.now(), comment="建行时间")
@@ -410,7 +418,20 @@ def store_conversation(
         )
         session.add(row)
         session.commit()
-        return row.id
+        new_id = row.id
+
+    # 首轮定名（见 freeze_derived_title）：会话还没有名字就把此刻显示的派生名写死一行，
+    # 此后改名只剩「用户手动改」一条路。放在这里而不是 workflow 里，是因为本函数是
+    # conversation_history 唯一的写入口，这是「第一次落库就定名」这条不变量的落点。
+    # 单独一层 try：定名是附带动作，失败绝不能牵连「这一轮到底存下了没有」这个事实
+    # （父轮的 stored_id 要如实回传，见 workflow.store_context）。
+    try:
+        freeze_derived_title(session_id)
+    except Exception:
+        logger.warning(
+            "会话首轮定名失败 session=%s（不影响本轮落库）", session_id, exc_info=True
+        )
+    return new_id
 
 
 def rewind_session(session_id: str, row_id: int) -> dict:
@@ -646,13 +667,20 @@ def _like_prefix(session_id: str) -> str:
     return f"{escaped}#%"
 
 
-def rename_session(session_id: str, title: str) -> None:
-    """设置会话的自定义名（upsert：没有就插一行，有就覆盖）。
+def rename_session(session_id: str, title: str, only_if_unnamed: bool = False) -> bool:
+    """设置会话名（upsert：没有就插一行，有就覆盖）。
 
     幂等 upsert 而不是「先查再决定 insert/update」：session_id 是主键，一个会话至多
     一行，两条分支合并成 get-or-create 就够了，不会撞唯一键。
     顺手把 is_active 置回 1——给已删除的会话改名（理论上前端不会这么干）等于让它复活，
     与其留下「元数据说删了、历史行还活着」的错位，不如让这一列跟历史行的口径一致。
+
+    only_if_unnamed：只在**还没有名字**的会话上写。微信插件用它——插件每个进程启动都会
+    给 `wechat` 这条会话报一次名，纯覆盖的 upsert 会把用户手动改的名冲掉（这正是
+    「改过的名字又变了」的来源之一）。有行就直接返回 False，连软删的行也不复活：
+    「这个会话已经有名字了」这个判断不该因为 is_active 而例外。
+
+    return: 是否真的写入了。
     """
     with SessionLocal() as session:
         row = session.get(ConversationSession, session_id)
@@ -660,10 +688,83 @@ def rename_session(session_id: str, title: str) -> None:
             session.add(
                 ConversationSession(session_id=session_id, title=title, is_active=1)
             )
+        elif only_if_unnamed:
+            return False
         else:
             row.title = title
             row.is_active = 1
         session.commit()
+        return True
+
+
+def get_session_title(session_id: str) -> str | None:
+    """取这个会话已定死的名字；还没定过（没有行）返回 None。
+
+    与 list_sessions 的「有行就用行」同源，所以返回值就是侧边栏此刻显示的那个名字。
+    """
+    if not session_id:
+        return None
+    with SessionLocal() as session:
+        row = session.get(ConversationSession, session_id)
+    if row is None:
+        return None
+    return (row.title or "").strip() or None
+
+
+def _derive_title(user_message: str | None) -> str:
+    """把首轮提问派生成侧边栏标题：压缩空白 → 截断 SESSION_TITLE_MAX_CHARS → 补省略号。
+
+    前端的 titleOf() 是同一套规则（同长度、同省略号、同样压缩空白），两处要逐字一致：
+    这个名字前端先显示、服务端随后定死（见 freeze_derived_title），差一个字用户就会
+    看到刷新后名字变样——那正是这次要修的毛病。
+    """
+    text = re.sub(r"\s+", " ", user_message or "").strip()
+    if not text:
+        return "新会话"
+    if len(text) > SESSION_TITLE_MAX_CHARS:
+        text = text[:SESSION_TITLE_MAX_CHARS] + "…"
+    return text
+
+
+def freeze_derived_title(session_id: str | None) -> bool:
+    """首轮定名：给还没有名字的会话把**此刻显示的**派生标题写死一行。
+
+    「名字定下来了」必须是服务端的事实，不能只是前端的约定——否则侧边栏的名字会被三件
+    事悄悄改掉：① 派生标题的截断规则前端（20 字无省略号）与后端（30 字加省略号）不一致；
+    ② 微信插件每次进程启动的 upsert 覆盖用户改的名；③ 派生标题取自该会话 min(id) 那一轮，
+    而「修改 / 重新生成」会把锚点及其之后的轮次作废（rewind_session），重新生成首轮就
+    让 min(id) 前移、名字跟着变。写下一行之后 list_sessions 走「改过名就用改的」那条路，
+    这三条一次性全断。
+
+    口径与 list_sessions 的派生路径完全一致（该会话**最早一条活跃非摘要行**的
+    user_message），所以本函数只会把用户此刻看到的名字原样固化，绝不改名；有行就返回
+    False（用户改过的名、软删会话留下的行都不动）。子会话（id 含 `#`）不是独立会话，
+    不参与命名——与 list_sessions 的过滤口径一致。
+    """
+    if not session_id or "#" in session_id:
+        return False
+    with SessionLocal() as session:
+        if session.get(ConversationSession, session_id) is not None:
+            return False
+        first = (
+            session.query(ConversationHistory.user_message)
+            .filter(
+                ConversationHistory.session_id == session_id,
+                ConversationHistory.is_active == 1,
+                ConversationHistory.is_summary == 0,
+            )
+            .order_by(ConversationHistory.id.asc())
+            .first()
+        )
+        if first is None:
+            return False  # 刚被作废（删除 / 回退），没有可派生的首轮
+        session.add(
+            ConversationSession(
+                session_id=session_id, title=_derive_title(first.user_message), is_active=1
+            )
+        )
+        session.commit()
+        return True
 
 
 def soft_delete_session(session_id: str) -> int:
@@ -711,8 +812,9 @@ def list_sessions() -> list:
              "updated_at": "..." | None, "turn_count": int},
             ...
         ]
-    title 分两种来源：用户在 conversation_session 里改过名 → 用改的；没改过才取该会话
-    最早一轮的 user_message（截断 SESSION_TITLE_MAX_CHARS，空则回退「新对话」）。
+    title 分两种来源：conversation_session 里有行 → 用那一行（用户手动改的名，或首轮落库时
+    定死的派生名，见 freeze_derived_title）；没有行才现取该会话最早一轮的 user_message 派生
+    （截断 SESSION_TITLE_MAX_CHARS，空则回退「新会话」）。
     老数据（session_id IS NULL）不属于任何会话，因此不会出现在这里。
 
     软删的会话自然不出现：它那些历史行的 is_active 已为 0，压根进不了下面的聚合。
@@ -751,29 +853,28 @@ def list_sessions() -> list:
             .filter(ConversationHistory.id.in_([r.first_id for r in agg]))
             .all()
         )
-        # 自定义会话名同样一次查完（一张表、一次 IN 查询）。没有对应的行 = 这个会话
-        # 没被改过名，标题仍需按首轮提问派生。
+        # 会话名同样一次查完（一张表、一次 IN 查询）。没有对应的行 = 这个会话还没定过名
+        # （既没被用户改过，也没走过首轮定名），标题仍需按首轮提问现派生。
         named_rows = (
             session.query(ConversationSession.session_id, ConversationSession.title)
             .filter(ConversationSession.session_id.in_([r.session_id for r in agg]))
             .all()
         )
-    titles = {row.id: (row.user_message or "").strip() for row in title_rows}
+    titles = {row.id: row.user_message for row in title_rows}
     custom_titles = {
         row.session_id: (row.title or "").strip() for row in named_rows
     }
 
     sessions = []
     for row in agg:
-        # 改过名就用改的（原样，不再截断加省略号——那是给派生标题用的收尾，
-        # 用户自己写的名字截掉反而像 bug；长度上限已在入口按 SESSION_NAME_MAX_CHARS 卡住）。
+        # 有行就用那一行（原样，不再截断加省略号——用户自己写的名字截掉反而像 bug，
+        # 而首轮定名写进去的派生名本来就已按 _derive_title 收过尾；长度上限已在
+        # 改名入口按 SESSION_NAME_MAX_CHARS 卡住）。
         custom = custom_titles.get(row.session_id)
         if custom:
             title = custom
         else:
-            title = titles.get(row.first_id) or "新对话"
-            if len(title) > SESSION_TITLE_MAX_CHARS:
-                title = title[:SESSION_TITLE_MAX_CHARS] + "…"
+            title = _derive_title(titles.get(row.first_id))
         sessions.append(
             {
                 "session_id": row.session_id,

@@ -13,3 +13,9 @@ chromadb>=1.0.0
 sentence-transformers>=3.3.0
 scikit-learn>=1.4.0
 langchain-core>=0.3.0   # @tool / Document（langgraph 已传递引入，仅固定）
+
+# ── 与 AstrBot 的进程协调 ───────────────────────────
+# AstrBot 随后端一起启动（微信通道靠它收消息），靠一把单实例文件锁避免 uvicorn --reload
+# 每重载一轮就把 AstrBot 实例堆起来。见 AstrBot/run_astrbot.py 与 backend/main.py 的 _start_astrbot。
+# 它本来已被 langchain / chromadb 传递引入，这里显式声明——传递依赖说没就没。
+filelock>=3.0.0

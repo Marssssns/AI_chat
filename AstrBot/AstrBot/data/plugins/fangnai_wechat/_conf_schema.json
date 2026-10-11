@@ -1,0 +1,59 @@
+{
+    "backend_base_url": {
+        "description": "🌐 Ai_chat 后端地址",
+        "type": "string",
+        "default": "http://127.0.0.1:8000",
+        "hint": "芳乃的工作流（D:\\Ai_chat）跑在这里。本机运行就是默认值。改了记得后端要在那个地址上真的起着。"
+    },
+    "session_id": {
+        "description": "💬 微信专用会话 ID",
+        "type": "string",
+        "default": "wechat",
+        "hint": "微信单独占一条会话、不与网页共用——共用就没法按渠道分出不同的提示词和输出格式。**起好名字就别再改**：改了就等于换了一条新会话，之前的微信对话不会跟过来。"
+    },
+    "session_title": {
+        "description": "🏷️ 会话在网页侧边栏显示的名字",
+        "type": "string",
+        "default": "微信",
+        "hint": "插件启动后会给这条会话改一次名，你在网页侧边栏就能看见它、点进去读完整对话。"
+    },
+    "admin_only": {
+        "description": "🔒 只响应管理员的消息",
+        "type": "bool",
+        "default": true,
+        "hint": "管理员在 AstrBot 的 admins_id 里配置。谨慎关闭：芳乃握有文件读写工具，等于把你的机器交给任何能给这个号发消息的人。"
+    },
+    "max_seg_chars": {
+        "description": "✂️ 单条气泡的字数上限",
+        "type": "int",
+        "default": 300,
+        "hint": "超过就按句末标点再切一刀。太大容易刷屏，太小会把句子切碎。",
+        "slider": {
+            "min": 50,
+            "max": 1000,
+            "step": 10
+        }
+    },
+    "max_segs": {
+        "description": "🔢 一次回复最多几条气泡",
+        "type": "int",
+        "default": 10,
+        "hint": "超出的内容会**合并**进最后一条，不会被丢掉。",
+        "slider": {
+            "min": 1,
+            "max": 30,
+            "step": 1
+        }
+    },
+    "sse_timeout": {
+        "description": "⏱️ 等待后端回复的超时（秒）",
+        "type": "int",
+        "default": 600,
+        "hint": "长任务期间不推任何消息、就静静等结果，所以给得比较宽。",
+        "slider": {
+            "min": 60,
+            "max": 1800,
+            "step": 30
+        }
+    }
+}

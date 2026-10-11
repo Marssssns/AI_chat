@@ -63,6 +63,7 @@ import json
 import logging
 import os
 import sys
+from datetime import datetime
 from pathlib import Path
 from typing import TypedDict
 
@@ -85,6 +86,8 @@ from backend.config import (
     COMPRESSION_TARGET_RATIO,
     COMPRESSION_THRESHOLD,
     CONTEXT_MAX_CHARS,
+    CONTEXT_MERGE_ROUNDS,
+    CONTEXT_MERGE_SESSIONS,
     HISTORY_FILE_TEXT_CAP,
     HISTORY_REASONING_CAP,
     HISTORY_TOOL_CAP,
@@ -119,6 +122,7 @@ from backend.config import (
 )
 from backend.database import (
     fetch_context_rows,
+    fetch_history_rows,
     store_compaction,
     store_conversation,
 )
@@ -143,12 +147,26 @@ from backend.rag.file_tools import (
     write_file,
 )
 from backend.rag.tools import retrieve_memory
+from backend.session_tools import list_conversations, recall_gist, recall_recent
 from backend.web_tools import fetch_rendered_full, fetch_rendered_preview
 
 logger = logging.getLogger(__name__)
 
 # 让 langchain-openai 能读到/写回 DeepSeek 的 reasoning_content（进程内幂等）。
 apply_patches()
+
+# 只绑给父 agent 的工具名（子工具表按名字扣除，见 build_workflow）。两条不同的理由：
+#   - delete_file：它内部 interrupt() 挂起等人工审批，而 /answer 的 Command(resume=...)
+#     只作用于**父的** thread；父被 resume 时 task 会整个重跑一遍，子 agent 的进度全丢，
+#     还会再弹一次审批。
+#   - 跨会话回忆三件套：子 agent 的产出有 1500 字上限，让它吞下 20 轮原文只会把预算撑爆，
+#     而它又写不进结论里——回忆是父 agent 的活。
+_PARENT_ONLY_TOOL_NAMES = frozenset({
+    DELETE_FILE_TOOL_NAME,
+    "list_conversations",
+    "recall_recent",
+    "recall_gist",
+})
 
 # 跨轮回带时允许「按地址重新读盘」的纯文本后缀。非此列的（docx/pdf/xlsx 等）直接走
 # process_trace 里的 full_text 兜底——按 utf-8 硬读二进制只会得到乱码，比读不到更糟。
@@ -281,6 +299,36 @@ SUB_ANSWER_NOTE = (
 )
 
 
+# ── 渠道 ────────────────────────────────────────────────────────────
+# 同一个工作流服务两条前端：网页（前端页面）与微信（AstrBot 插件）。
+# 渠道由端点在 config.configurable["channel"] 注入，与 emit / result / thread_id 同一条路
+# ——都是每请求的元数据，不进 state（state 要可序列化，且节点间不需要共享它）。
+CHANNEL_WEB = "web"
+CHANNEL_WECHAT = "wechat"
+
+# 微信渠道的输出约定。与 ANSWER_NOTE 是**替代**关系而不是叠加：微信不渲染 Markdown，
+# 且回复会被插件按空行/句末标点切成短气泡，"面向用户的 Markdown 回答"那套要求在这里
+# 只会产出满屏的井号与星号。
+#
+# 也**不带 _planning_note()**：微信端当前不暴露任何工具调用过程，去教它用 todo_write
+# 拆解任务，用户只会觉得回复莫名变慢了。
+WECHAT_ANSWER_NOTE = (
+    "\n\n【输出约定】先充分深度思考，然后只输出你**要对主人说的话**。"
+    "主人是在手机微信上跟你聊天，你写出来的每个字都会被直接发到他手机上：\n"
+    "- 用纯文本，不要 Markdown——不写 # 标题、不写 ** 加粗、不用 ` 代码块、不画表格。"
+    "要分点就用「1. 2. 3.」或「- 」。\n"
+    "- 说人话，像面对面聊天那样，不要「首先 / 其次 / 综上所述」这类书面收尾。\n"
+    "- 一段别太长（尽量 200 字以内）。长回复会被切成好几条气泡依次发出去，"
+    "所以段落之间用空行隔开，让切分点落在你希望的地方。\n"
+    "- 不要复述你的推理过程，不要罗列你用过的工具名，也不要写「本轮深度思考」"
+    "这类小节标题——正文只写回答本身。\n\n"
+    # 微信端目前没有人工审批回环（delete_file 会挂起整轮、在网页端等确认，从微信答不了）。
+    # 这里先在提示词层面拦住，插件侧另有一道「请到网页端确认」的兜底。
+    "【本渠道限制】不要调用 delete_file——微信端没有人工确认的入口，这一轮会卡死。"
+    "主人要删文件时，让他到网页端跟你说。"
+)
+
+
 def _noop(event: str, payload: dict) -> None:
     """无 emitter（旧 /chat 路径）时的占位，直接吞掉事件。"""
 
@@ -289,6 +337,33 @@ def _get_emitter(config: RunnableConfig | None):
     """从运行配置里取出端点注入的 emit 回调；缺省用 noop（不推送、不打断）。"""
     cfg = (config or {}).get("configurable") or {}
     return cfg.get("emit") or _noop
+
+
+def _get_channel(config: RunnableConfig | None) -> str:
+    """从运行配置里取出本轮渠道；认不出时按网页端处理。
+
+    网页是功能最全的那条路径（有 Markdown、有过程展示、有审批入口），退到它不会丢能力，
+    只是格式不合适；反过来误判成微信则会平白阉掉 delete_file。
+    """
+    cfg = (config or {}).get("configurable") or {}
+    channel = cfg.get("channel")
+    return channel if isinstance(channel, str) and channel else CHANNEL_WEB
+
+
+def _channel_block(channel: str) -> str:
+    """按渠道追加的头部说明。网页端返回空串——它是基准形态，不需要额外解释。
+
+    放在 head 而不是只靠 _with_answer_note 的尾部约定：head 是「你是谁、在跟谁说话」，
+    和 persona 同一层，读到的位置最靠前；尾部约定则是「这次输出要守什么格式」。
+    两者重复一句渠道说明是有意的——长 system 里关键约束说一遍容易淹掉。
+    """
+    if channel != CHANNEL_WECHAT:
+        return ""
+    return (
+        "【当前渠道】你现在是通过**手机微信**跟主人对话，不是网页。"
+        "你写出的内容会被切成多条短气泡依次发到他手机上，所以回复要短、要口语化、"
+        "不要用 Markdown 语法。具体格式见下面的【输出约定】。"
+    )
 
 
 def _get_result_sink(config: RunnableConfig | None) -> dict | None:
@@ -788,8 +863,15 @@ def _attach_result(calls: list, entry: dict) -> None:
             return
 
 
-def _trace_tool_groups(process_trace, row_id) -> tuple:
+def _trace_tool_groups(process_trace, row_id, id_prefix: str = "") -> tuple:
     """把一行 trace 切成「思考单元」序列，并给出尾段推理。
+
+    id_prefix 会加在每个 tool_call id 前面，用途只有一个：**跨渠道混排**时给外来轮次的 id
+    划一块命名空间（见 prepare_context）。真实 trace 里的 id 是模型生成的随机串
+    （`call_00_xxx`），两条无关会话撞 id 的概率虽小但不必赌——同一个请求里出现重复 id
+    会让工具调用与结果的对应关系变得有歧义，而 _validate_tool_pairing 是**局部**配对检查，
+    抓不到这种跨轮撞车。加前缀后外来轮次的 id 里带上了自己的行主键（全表唯一），这个
+    不变量就变成结构性的，不再依赖概率。
 
     一个思考单元 = 一次 think 的产物：它的推理 +（带工具时的）前置正文 + 它发起的工具
     调用及结果。trace 的形状由 think_node/tools_node 决定，恒为：
@@ -829,7 +911,7 @@ def _trace_tool_groups(process_trace, row_id) -> tuple:
                     # （_lc_tool_call_to_openai_tool_call 直接取 tool_call["id"]）。故按
                     # 「行号 + 本行序号」合成一个确定性 id——它是协议标识符，不是伪造的
                     # 过程内容，且同一行每次算出来都一样，可重复。
-                    "id": _str(entry.get("id")) or f"call_hist_{row_id}_{call_seq}",
+                    "id": id_prefix + (_str(entry.get("id")) or f"call_hist_{row_id}_{call_seq}"),
                     "name": _str(entry.get("name")),
                     "args": _tool_args(entry),
                     "result": None,
@@ -878,7 +960,7 @@ def _validate_tool_pairing(messages: list) -> str:
     return ""
 
 
-def _native_turn(row: dict, row_id) -> list:
+def _native_turn(row: dict, row_id, id_prefix: str = "") -> list:
     """把一行历史还原成原生消息序列（不含该行的用户输入）。
 
     L0 轨迹完整 → [assistant(tool_calls) + tool…]… + assistant(最终答案)，
@@ -886,6 +968,9 @@ def _native_turn(row: dict, row_id) -> list:
     老行（无 process_trace）→ 只有最后一条 assistant，推理取 think_content 列；
     **绝不凭空造 tool 消息**——造不出合法的 tool_call_id，也违背「不伪造过程记录」。
     轨迹残缺时按降级阶梯走，最差退化为「只有最终答案的一条 assistant」。
+
+    id_prefix 原样透传给 _trace_tool_groups（跨渠道混排时给外来轮次划 id 命名空间，
+    见那里的说明）；不传即与从前逐字相同，独立调用方零改动。
     """
     assistant = _clean_history_text(_str(row.get("assistant_message")).strip())
     think = _clean_history_text(
@@ -895,7 +980,7 @@ def _native_turn(row: dict, row_id) -> list:
     if not process_trace:
         return [AIMessage(content=assistant, additional_kwargs=_reasoning_kwargs(think))]
 
-    groups, tail_reasoning = _trace_tool_groups(process_trace, row_id)
+    groups, tail_reasoning = _trace_tool_groups(process_trace, row_id, id_prefix)
     messages: list = []
     for group in groups:
         # L1/L2：只还原「拿到了结果的调用」。同组里没结果的调用当作没发生过——因为
@@ -993,6 +1078,120 @@ def _skill_block() -> str:
     return f"以下是输出目录的索引 skill.md，里面写清了每个文件什么时候该读。\n{text}"
 
 
+def _merge_specs() -> tuple[tuple[str, str], ...]:
+    """解析 CONTEXT_MERGE_SESSIONS：每项是「会话id:标签」，只写 id 则标签退化成 id。
+
+    按 id 去重（先出现的标签胜出）：同一个 id 写两遍是配置手滑会犯的错，真出现了也只该读一次，
+    否则那批轮次会在时间线里出现两遍。空项、空 id 直接跳过。
+    """
+    specs: dict[str, str] = {}
+    for raw in CONTEXT_MERGE_SESSIONS.split(","):
+        sid, _, label = raw.partition(":")
+        sid = sid.strip()
+        label = label.strip() or sid
+        if sid and sid not in specs:
+            specs[sid] = label
+    return tuple(specs.items())
+
+
+async def _merge_rows(session_id) -> dict:
+    """取要混排进**本**会话的外来轮次与摘要（默认就是微信那条会话）。
+
+    返回 {"turns": [(row, 标签), …], "summaries": [(标签, 摘要正文), …], "labels": (标签, …)}。
+
+    整体软失败：混排只是锦上添花，任何一步出错都退回「只看本会话」，绝不拖垮这一轮对话。
+    自注入在这里挡掉——当前会话也在合并名单里时（比如微信自己那一轮）整条跳过，否则它会把
+    自己刚说过的话在时间线里再看一遍。
+    """
+    empty: dict = {"turns": [], "summaries": [], "labels": ()}
+    specs = tuple((sid, label) for sid, label in _merge_specs() if sid != _str(session_id))
+    if not specs:
+        return empty
+
+    turns: list[tuple[dict, str]] = []
+    summaries: list[tuple[str, str]] = []
+    labels: list[str] = []
+    try:
+        for sid, label in specs:
+
+            def read(sid=sid):
+                # 一次读齐两样：只有持锁期间读到的才算同一个时间点（数据库是同步的，
+                # 在锁里连读两回本来也没人插得进来，但把两次读绑成一个 read 更不容易写错）。
+                return (
+                    fetch_context_rows(sid),
+                    fetch_history_rows(limit=CONTEXT_MERGE_ROUNDS, session_id=sid),
+                )
+
+            ctx_rows, recent = await _read_locked(sid, read)
+            text = ""
+            for row in ctx_rows:
+                if row.get("is_summary"):
+                    text = _strip_summary_prefix(_str(row.get("assistant_message")))
+                    break
+            # 窗口里已被摘要覆盖的轮次丢掉——它们就在上面那份摘要里。摘要覆盖的正是「保留窗口
+            # （RECENT_ROUNDS_KEEP）之外」的轮次，照搬 20 轮原文会让最旧的那几轮同时以摘要和
+            # 原文出现，同一件事说两遍，而摘要那份是归纳过的、可能和原文有出入。
+            got = [(row, label) for row in recent if not row.get("is_compressed")]
+            if text:
+                summaries.append((label, text))
+            turns.extend(got)
+            # 标签只在**真取到东西**时才记：会话 id 写错（或那个会话还空着）时一个字符都进不来，
+            # 却因为表里躺着个标签而往 head 里写一段「带 [微信] 前缀的话…」——凭空解释一个
+            # 时间线里根本不存在的标记。
+            if text or got:
+                labels.append(label)
+    except Exception:
+        logger.exception("读取待合并会话失败，本轮只带本会话的上下文")
+        return empty
+
+    # 体积记一笔：混排的轮次会被 _context_chars 计入本会话的压缩阈值，量级得看得见。
+    chars = sum(
+        len(_str(row.get("user_message"))) + len(_str(row.get("assistant_message")))
+        for row, _ in turns
+    )
+    logger.debug(
+        "跨渠道合并：%d 轮 + %d 份摘要（约 %d 字符）→ session=%s",
+        len(turns),
+        len(summaries),
+        chars,
+        session_id,
+    )
+    return {"turns": turns, "summaries": summaries, "labels": tuple(labels)}
+
+
+def _foreign_summary_block(summaries: list) -> str:
+    """把**别的渠道**会话的压缩摘要包装成 system 里的一段（不单独成条）。"""
+    if not summaries:
+        return ""
+    body = "\n\n".join(f"【{label}】{text}" for label, text in summaries)
+    return (
+        "以下是主人在**别的渠道**和你对话时留下的压缩摘要（渠道标在方括号里），用于延续那边的"
+        "记忆。它同样是对早期对话的归纳，不是主人说过的话：不要向用户复述它，也不要模仿它的格式。\n"
+        f"{body}"
+    )
+
+
+def _merge_note(labels) -> str:
+    """解释时间线里的渠道标记；没有外来轮次时返回空串。
+
+    第 3 条是硬需求：_channel_block 只给微信渠道加纯文本约束，而混排会把大段纯文本样式直接
+    摆到网页端眼前——正是 _strip_leaked_sections / _with_answer_note 那两次踩过的格式反馈环。
+    边界必须在这儿划清：那边的限制只属于那边。
+    """
+    unique = tuple(dict.fromkeys(labels))
+    if not unique:
+        return ""
+    marks = "、".join(f"[{name}]" for name in unique)
+    names = "、".join(unique)
+    return (
+        f"下面这段对话里带 {marks} 前缀的话，是主人在{names}上说的：前缀由系统加上，"
+        "不是主人打的字。那不是别人，是同一个主人、同一个你，只是换了个渠道说话，"
+        "按时间顺序和别的话一起理解就行。\n"
+        f"另有一点：{names}那边只收纯文本、排版上不加 Markdown，那是**那边**的限制，"
+        "不代表你在当前渠道也要写成那样——你在当前渠道照常用你本来的格式回答。"
+    )
+
+
 async def prepare_context(
     state: ChatState,
     config: RunnableConfig | None = None,
@@ -1000,11 +1199,11 @@ async def prepare_context(
 ) -> dict:
     """节点一：组装对话黑板 dialogue（一次完成，本轮不再变）。
 
-    role 只有 "main"（默认）与 "sub" 两种，决定头部 system 用哪一份：父 agent 是
-    persona + skill 索引 + 压缩摘要，子 agent 整条换成 SUB_SYSTEM_PROMPT。这个参数**不必
+    role 只有 "main"（默认）与 "sub" 两种，决定头部 system 用哪一份：父 agent 是 persona +
+    skill 索引 + 压缩摘要 + 跨渠道合并的说明，子 agent 整条换成 SUB_SYSTEM_PROMPT。这个参数**不必
     经 state 传递**——它产生自图的装配期，子图用 functools.partial(role="sub") 绑好后
     add_node（见 build_workflow）。默认值让独立调用方（_native_context_probe.py）零改动。
-    config 只是为了让签名与其它节点一致；本节点不推事件、不读信箱。
+    config 只读其中的 channel（决定 head 里要不要加渠道说明）；本节点不推事件、不读信箱。
 
     历史按**原生消息**还原，不再把过程压成散文塞进 assistant 正文——那样做会让模型看到
     一组「我上轮说过的话恰好长这样」的格式范例，于是模仿着把过程和推理写进 content，
@@ -1012,56 +1211,74 @@ async def prepare_context(
 
     - persona SystemMessage（非空才注入），**活跃摘要并入这一条**：摘要不是「某个用户
       说了什么」，独自成条会造出第二条 system；
-    - 跨轮历史：**只取同一会话**、且未被压缩的行（is_active=1 AND is_compressed=0），
-      每轮 = 用户 HumanMessage + 原生消息序列（见 _native_turn）：assistant(tool_calls)
-      + tool… + assistant(最终答案)，推理挂在 reasoning_content 上；
+    - 跨轮历史：**只取未被压缩的行**（is_active=1 AND is_compressed=0），每轮 = 用户
+      HumanMessage + 原生消息序列（见 _native_turn）：assistant(tool_calls) + tool… +
+      assistant(最终答案)，推理挂在 reasoning_content 上；
+    - **跨渠道混排**（仅 role="main"）：把 config.CONTEXT_MERGE_SESSIONS 里那些会话的轮次
+      按 (created_at, id) 与上面的历史混成**同一条时间线**，外来轮次的用户输入带 [渠道]
+      前缀（见 _merge_rows）。两边的轮次各归各的会话——混排只影响本次请求里看到什么，
+      谁的压缩也不会把对方吞进自己的摘要；
     - 末尾追加当前用户输入。
     同时把 tool_ctx / trace 复位、tool_rounds 归零。
 
     组装前先取本会话的压缩锁：若上一轮触发了后台压缩且尚未完成，本轮在此挂起等待，
     保证读到的是压缩后的新鲜上下文（超时则放行，见下）。
     """
-    # 只锁「读历史」这一段，不锁整轮——整轮持锁会把同会话对话串行化。
-    # 超时放行是刻意的保险：宁可偶发读到旧上下文，也不能因一次卡死的压缩让该会话
-    # 再也无法对话（COMPRESSION_LOCK_TIMEOUT，默认 30s）。
-    # 一律用 async with（不手工 acquire/release）：压缩任务被取消/抛异常时也能靠
-    # __aexit__ 释放锁，否则该会话后续每一轮都会永久挂死。
     session_id = state.get("session_id")
-    rows = None
-    try:
-        async with asyncio.timeout(COMPRESSION_LOCK_TIMEOUT):
-            async with _session_lock(session_id):
-                rows = fetch_context_rows(session_id)
-    except TimeoutError:
-        logger.warning(
-            "等待压缩锁超时（%.0fs），本轮按未压缩的上下文继续 session=%s",
-            COMPRESSION_LOCK_TIMEOUT,
-            session_id,
-        )
-    if rows is None:
-        # 走到这里有两种可能：等锁超时（降级不持锁读），或取到行之后才越界超时
-        # （context manager 已按序退出、锁已释放，重读一次代价可忽略）。
-        rows = fetch_context_rows(session_id)
+    # 只锁「读历史」这一段，不锁整轮——整轮持锁会把同会话对话串行化。锁的细节见 _read_locked。
+    rows = await _read_locked(session_id, lambda: fetch_context_rows(session_id))
 
-    dialogue: list = []
+    own_rows: list[tuple[dict, str | None]] = []
     summary_text = ""
-
     for row in rows:
         if row.get("is_summary"):
             # 每会话至多一条活跃摘要。不在这里单独成条，而是并进下面的头部 system。
             summary_text = _strip_summary_prefix(_str(row.get("assistant_message")))
             continue
+        own_rows.append((row, None))
+
+    # 跨渠道混排：别的会话（默认微信）的轮次按时间插进同一条时间线，摘要并入头部。
+    # 只给父 agent 做：子 agent 面对的是父 agent 派下来的一条任务，渠道上下文与它无关
+    # （它的 head 整条换成 SUB_SYSTEM_PROMPT，也不该看到那些说明），白读两趟数据库更没道理。
+    #
+    # 排序键里的 id 是 conversation_history 的主键、全表自增：同秒内也能定序，跨会话混排
+    # 用不着担心并列。created_at 兜底成 datetime.min：老行若缺这一列，宁可全排到最前面，
+    # 也不能让排序抛 TypeError 把整轮对话打死。
+    merged = (
+        await _merge_rows(session_id)
+        if role == "main"
+        else {"turns": [], "summaries": [], "labels": ()}
+    )
+    timeline = own_rows + list(merged["turns"])
+    timeline.sort(
+        key=lambda item: (item[0].get("created_at") or datetime.min, item[0].get("id") or 0)
+    )
+
+    dialogue: list = []
+    for row, label in timeline:
         user = (row.get("user_message") or "").strip()
         assistant = (row.get("assistant_message") or "").strip()
         if not user and not assistant:
             continue
-        dialogue.append(HumanMessage(content=user))
-        dialogue.extend(_native_turn(row, row.get("id")))
+        # 渠道标记只打在用户输入上：_native_turn 产出的 assistant(tool_calls) 消息 content
+        # 可能是空的，往里塞前缀纯属噪声；而每条外来轮次都以带标记的用户输入开头，归属
+        # 已经够清楚。旧行可能压根没有 user_message，此时就只剩一条 assistant，不加标记。
+        dialogue.append(HumanMessage(content=f"[{label}] {user}" if label and user else user))
+        # 外来轮次的 tool_call id 加一层前缀（含它自己的行主键）：本会话那几轮保持原样，
+        # 免得为了一个不常发生的问题把所有历史 id 都改一遍。见 _trace_tool_groups。
+        dialogue.extend(
+            _native_turn(
+                row,
+                row.get("id"),
+                id_prefix=f"m{row.get('id')}_" if label else "",
+            )
+        )
 
-    # 头部 system = persona + skill 索引 + 压缩摘要，合成同一条：请求里保持「恰好一条
-    # system 且在首位」——DeepSeek 文档示例只有这一种形态。_with_answer_note 追加的输出
-    # 约定会落在它的末尾，作为最后一条指令反而更利。
-    # 排序：persona 与 skill 都是「长期成立」的，压缩摘要是「本轮状态」，状态贴着对话。
+    # 头部 system = persona + skill 索引 + 压缩摘要 + 混排说明，合成同一条：请求里保持
+    # 「恰好一条 system 且在首位」——DeepSeek 文档示例只有这一种形态。_with_answer_note 追加
+    # 的输出约定会落在它的末尾，作为最后一条指令反而更利。
+    # 排序：persona 与 skill 都是「长期成立」的，压缩摘要是「本轮状态」，状态贴着对话；
+    # 两份摘要在前、解释标记的话在后——先给事实，再给「怎么读这些事实」。
     if role == "sub":
         # 子 agent 的 head 整条换掉：persona（朝武芳乃）和 skill 索引都是「和用户对话」
         # 才需要的东西，它面对的是父 agent 派下来的一条任务（见 SUB_SYSTEM_PROMPT）。
@@ -1069,9 +1286,18 @@ async def prepare_context(
         # 这个循环本来就不会取到任何行，也就没有摘要可言。
         head = SUB_SYSTEM_PROMPT
     else:
+        # 渠道说明紧跟在 persona 之后：它和 persona 同属「你是谁、在跟谁说话」
+        # 这一层，排在 skill 索引与压缩摘要（都是「本轮状态」）之前。
         head = "\n\n".join(
             part
-            for part in (PERSONA_PROMPT, _skill_block(), _summary_block(summary_text))
+            for part in (
+                PERSONA_PROMPT,
+                _channel_block(_get_channel(config)),
+                _skill_block(),
+                _summary_block(summary_text),
+                _foreign_summary_block(merged["summaries"]),
+                _merge_note(merged["labels"]),
+            )
             if part
         )
     if head:
@@ -1117,7 +1343,16 @@ def make_nodes(tool_node: ToolNode, llm_with_tools, role: str = "main"):
     # 输出约定按角色定一次（不放在每次调用里算）：父 agent 用 persona 版叠上规划/委派段，
     # 子 agent 用任务版。子图里**不能**出现规划段——它没有 todo_write 也没有 task，
     # 教它去用不存在的工具只会白烧轮次。
-    answer_note = SUB_ANSWER_NOTE if role == "sub" else ANSWER_NOTE + _planning_note()
+    #
+    # 渠道也只在父 agent 这一侧分：子 agent 面对的是父派下来的一条任务，跟用户在哪个端
+    # 说话无关，它的产出必须自包含，格式由 SUB_ANSWER_NOTE 定死，所以两个槽位填同一份。
+    # 两串都在装配期算好、每轮只挑一个用，为的是保住「按角色定一次」这个性质——
+    # _planning_note() 的结果不该每一轮重新拼一遍。
+    if role == "sub":
+        note_default = note_wechat = SUB_ANSWER_NOTE
+    else:
+        note_default = ANSWER_NOTE + _planning_note()
+        note_wechat = WECHAT_ANSWER_NOTE
 
     async def think_node(state: ChatState, config: RunnableConfig) -> dict:
         """节点二：原生深度思考（也是本链路的作答节点）。
@@ -1133,7 +1368,7 @@ def make_nodes(tool_node: ToolNode, llm_with_tools, role: str = "main"):
         model = llm_with_tools if rounds < MAX_TOOL_ROUNDS else llm
         model_messages = _with_answer_note(
             list(state.get("dialogue", [])) + list(state.get("tool_ctx", [])),
-            note=answer_note,
+            note=note_wechat if _get_channel(config) == CHANNEL_WECHAT else note_default,
         )
 
         if emit is _noop:
@@ -1606,6 +1841,31 @@ def _session_lock(session_id) -> asyncio.Lock:
 
     # setdefault 的原子性：字典的 setdefault 在单线程事件循环中不会被打断，因此并发调用时同一会话只会得到同一把锁。
     return _SESSION_LOCKS.setdefault(_str(session_id) or "__no_session__", asyncio.Lock())
+
+
+async def _read_locked(session_id, read):
+    """在**指定会话**的压缩锁下读一次它的历史；等锁超时就降级为不持锁重读。
+
+    超时放行是刻意的保险：宁可偶发读到旧上下文，也不能因一次卡死的压缩让该会话再也无法
+    对话（COMPRESSION_LOCK_TIMEOUT，默认 30s）。一律用 async with（不手工 acquire/release）：
+    压缩任务被取消/抛异常时也能靠 __aexit__ 释放锁，否则该会话后续每一轮都会永久挂死。
+
+    read 是**同步**可调用（底层 DAO 都是同步的），返回什么就原样返回什么。一次 read 里
+    可以读完所有要读的东西——持锁期间读到的几份数据才处于同一个时间点。
+    """
+    try:
+        async with asyncio.timeout(COMPRESSION_LOCK_TIMEOUT):
+            async with _session_lock(session_id):
+                return read()
+    except TimeoutError:
+        # 走到这里有两种可能：压根没等到锁，或取到数据之后才越界超时（此时 context manager
+        # 已按序退出、锁已释放，重读一次代价可忽略）。两种情况都按「不持锁读」处理。
+        logger.warning(
+            "等待压缩锁超时（%.0fs），本轮按未压缩的上下文继续 session=%s",
+            COMPRESSION_LOCK_TIMEOUT,
+            session_id,
+        )
+        return read()
 
 
 def _format_compaction_input(summaries: list, older: list) -> str:
@@ -2147,6 +2407,11 @@ async def build_workflow():
     # 30 多次调用（2026-10-07 那次长任务就是这么烧的）。
     tools += [list_files]
 
+    # 跨会话回忆：微信与网页各开一条会话（不共用是有意的，见 session_tools），于是「别的
+    # 会话里聊过什么」需要模型主动去查。数据源全在 database 里现成躺着，不需要任何 MCP，
+    # 故与 list_files 一样放在这个 if 之外。
+    tools += [list_conversations, recall_recent, recall_gist]
+
     if MCP_MARKDOWN_WRITER_ENABLED:
         # 只有隐藏写入器注入成功才绑定写工具：绑定一个必然报错的工具会白烧一轮
         # 工具调用，还容易被模型当成「已经写好了」。
@@ -2185,11 +2450,11 @@ async def build_workflow():
     tools += [delete_file]
 
     # 子工具表必须在这里、**在 todo_write 与 task 进父表之前**扣出来——此刻它天然不含
-    # 这两个，不用再写一遍「扣掉谁」的名单。delete_file 要显式排除：它内部 interrupt()
-    # 挂起等人工审批，而 /answer 的 Command(resume=...) 只作用于**父的** thread；父被
-    # resume 时 task 会整个重跑一遍，子 agent 的进度全丢，还会再弹一次审批。
+    # 这两个，不用再写一遍「扣掉谁」的名单。父专属的按名字扣（见 _PARENT_ONLY_TOOL_NAMES）。
     sub_tools = (
-        [t for t in tools if t.name != DELETE_FILE_TOOL_NAME] if SUB_AGENT_ENABLED else None
+        [t for t in tools if t.name not in _PARENT_ONLY_TOOL_NAMES]
+        if SUB_AGENT_ENABLED
+        else None
     )
 
     # 规划工具只给父 agent：叶子任务里做嵌套规划没有收益（子图那份 ANSWER_NOTE 也不提它）。
