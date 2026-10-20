@@ -494,16 +494,19 @@ COMPRESSION_MODEL_THINKING = os.getenv("COMPRESSION_MODEL_THINKING", "disabled")
 # 宁可偶发旧上下文，也不能因为一次卡死的压缩让该会话再也无法对话。
 COMPRESSION_LOCK_TIMEOUT = float(os.getenv("COMPRESSION_LOCK_TIMEOUT", "30"))
 
-# ── 上下文合并：把别的渠道的会话混排进网页会话（见 workflow._merge_rows）──
+# ── 上下文合并 / 通道：把订阅的来源会话混排进本会话（见 workflow._merge_rows）──
 # 微信和网页各开一条会话（不共用是有意的，见 session_tools 模块注释），代价是
-# 「你在微信上刚说的那件事」在网页这条会话里天然不可见。这里把指定会话的轮次按
-# (created_at, id) 混排进每一条**网页**会话的时间线，并给它们打上渠道标记。
-# 格式：多个用逗号分隔，每项是「会话id:标签」（只写 id 则标签退化成 id 本身）。
-# 单向：只在「不是这个会话自己」的轮次上注入。留空即整体关闭这个行为。
-CONTEXT_MERGE_SESSIONS = os.getenv("CONTEXT_MERGE_SESSIONS", "wechat:微信")
-# 每个被合并的会话取多少轮。窗口内**已被摘要覆盖**（is_compressed=1）的轮次会被丢掉
-# ——它们已经在摘要里了，再取一遍就是同一件事说两遍。详见 workflow._merge_rows。
-CONTEXT_MERGE_ROUNDS = int(os.getenv("CONTEXT_MERGE_ROUNDS", "20"))
+# 「你在微信上刚说的那件事」在网页这条会话里天然不可见。这里把来源会话的轮次按
+# (created_at, id) 混排进本会话的时间线，并给它们打上会话名标记。
+#
+# 来源不再由环境变量决定：**表 session_subscription 是唯一来源**（前端会话行上的
+# 「通道」按钮勾选，见 main.session_subscriptions_put）。新会话默认不共享任何东西。
+#
+# 下面这项只标记「哪些来源在那边只收纯文本」（微信：不渲染 Markdown、回复被切成短气泡），
+# 只影响 _merge_note 里那句格式说明要不要出现、点谁的名，**不影响取数**。
+# 必须按会话 id 列，逗号分隔——别的来源（网页会话）不加这一句，否则会把微信的格式约束
+# 错扣到它们头上，正是 _strip_leaked_sections 两次踩过的格式反馈环。
+CONTEXT_MERGE_PLAINTEXT_SESSIONS = os.getenv("CONTEXT_MERGE_PLAINTEXT_SESSIONS", "wechat")
 
 # 分块参数（语义块粒度，可调）
 MAX_CHUNK_TOKENS = int(os.getenv("MAX_CHUNK_TOKENS", "2500"))

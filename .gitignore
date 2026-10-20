@@ -27,6 +27,7 @@ _native_context_probe.py
 _todo_write_probe.py
 _sub_graph_probe.py
 _merge_probe.py
+_channel_probe.py
 test_main.http
 
 # 改大文件前留的整文件备份（如 backend/workflow.py.bak）。没有 git 之外的版本控制

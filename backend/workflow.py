@@ -63,7 +63,7 @@ import json
 import logging
 import os
 import sys
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from typing import TypedDict
 
@@ -86,8 +86,7 @@ from backend.config import (
     COMPRESSION_TARGET_RATIO,
     COMPRESSION_THRESHOLD,
     CONTEXT_MAX_CHARS,
-    CONTEXT_MERGE_ROUNDS,
-    CONTEXT_MERGE_SESSIONS,
+    CONTEXT_MERGE_PLAINTEXT_SESSIONS,
     HISTORY_FILE_TEXT_CAP,
     HISTORY_REASONING_CAP,
     HISTORY_TOOL_CAP,
@@ -122,7 +121,8 @@ from backend.config import (
 )
 from backend.database import (
     fetch_context_rows,
-    fetch_history_rows,
+    get_session_display_titles,
+    get_session_subscriptions,
     store_compaction,
     store_conversation,
 )
@@ -863,15 +863,8 @@ def _attach_result(calls: list, entry: dict) -> None:
             return
 
 
-def _trace_tool_groups(process_trace, row_id, id_prefix: str = "") -> tuple:
+def _trace_tool_groups(process_trace, row_id) -> tuple:
     """把一行 trace 切成「思考单元」序列，并给出尾段推理。
-
-    id_prefix 会加在每个 tool_call id 前面，用途只有一个：**跨渠道混排**时给外来轮次的 id
-    划一块命名空间（见 prepare_context）。真实 trace 里的 id 是模型生成的随机串
-    （`call_00_xxx`），两条无关会话撞 id 的概率虽小但不必赌——同一个请求里出现重复 id
-    会让工具调用与结果的对应关系变得有歧义，而 _validate_tool_pairing 是**局部**配对检查，
-    抓不到这种跨轮撞车。加前缀后外来轮次的 id 里带上了自己的行主键（全表唯一），这个
-    不变量就变成结构性的，不再依赖概率。
 
     一个思考单元 = 一次 think 的产物：它的推理 +（带工具时的）前置正文 + 它发起的工具
     调用及结果。trace 的形状由 think_node/tools_node 决定，恒为：
@@ -911,7 +904,7 @@ def _trace_tool_groups(process_trace, row_id, id_prefix: str = "") -> tuple:
                     # （_lc_tool_call_to_openai_tool_call 直接取 tool_call["id"]）。故按
                     # 「行号 + 本行序号」合成一个确定性 id——它是协议标识符，不是伪造的
                     # 过程内容，且同一行每次算出来都一样，可重复。
-                    "id": id_prefix + (_str(entry.get("id")) or f"call_hist_{row_id}_{call_seq}"),
+                    "id": _str(entry.get("id")) or f"call_hist_{row_id}_{call_seq}",
                     "name": _str(entry.get("name")),
                     "args": _tool_args(entry),
                     "result": None,
@@ -960,7 +953,7 @@ def _validate_tool_pairing(messages: list) -> str:
     return ""
 
 
-def _native_turn(row: dict, row_id, id_prefix: str = "") -> list:
+def _native_turn(row: dict, row_id) -> list:
     """把一行历史还原成原生消息序列（不含该行的用户输入）。
 
     L0 轨迹完整 → [assistant(tool_calls) + tool…]… + assistant(最终答案)，
@@ -969,8 +962,8 @@ def _native_turn(row: dict, row_id, id_prefix: str = "") -> list:
     **绝不凭空造 tool 消息**——造不出合法的 tool_call_id，也违背「不伪造过程记录」。
     轨迹残缺时按降级阶梯走，最差退化为「只有最终答案的一条 assistant」。
 
-    id_prefix 原样透传给 _trace_tool_groups（跨渠道混排时给外来轮次划 id 命名空间，
-    见那里的说明）；不传即与从前逐字相同，独立调用方零改动。
+    只用于**本会话自己的行**。外来行（跨会话共享来的）走 _visible_turn：那边不带
+    tool_calls、不带推理，因此也不存在跨会话撞 tool_call id 的问题。
     """
     assistant = _clean_history_text(_str(row.get("assistant_message")).strip())
     think = _clean_history_text(
@@ -980,7 +973,7 @@ def _native_turn(row: dict, row_id, id_prefix: str = "") -> list:
     if not process_trace:
         return [AIMessage(content=assistant, additional_kwargs=_reasoning_kwargs(think))]
 
-    groups, tail_reasoning = _trace_tool_groups(process_trace, row_id, id_prefix)
+    groups, tail_reasoning = _trace_tool_groups(process_trace, row_id)
     messages: list = []
     for group in groups:
         # L1/L2：只还原「拿到了结果的调用」。同组里没结果的调用当作没发生过——因为
@@ -1033,6 +1026,37 @@ def _native_turn(row: dict, row_id, id_prefix: str = "") -> list:
     return messages
 
 
+def _visible_turn(row: dict) -> list:
+    """把一行**外来会话**的历史还原成那一条 AI 正文消息（不含用户输入）。
+
+    跨会话共享（通道）专用。与 _native_turn 一样**不含该行的用户输入**——那条由
+    prepare_context 的渲染循环统一产出（外来行还要带上 [会话名] 前缀），这里只负责
+    AI 那一侧，否则用户的话会在时间线里出现两遍。
+
+    与 _native_turn 的差别不只是「少还原一点」：
+
+    1. **不带 process_trace**。那是本轮的过程记录，工具结果可以无上限
+       （fetch_rendered_full 的 WEB_FETCH_FULL_MAX_CHARS 默认 0 = 不限，整页正文都能进来）。
+       这些体积会被 _context_chars 算进**本会话**的压缩阈值，而 compress_history 又只压
+       本会话自己的行——压不动外来内容，于是它是一段结构性无界的尾巴。只取用户可见正文，
+       体积就交给来源会话自己的压缩去管（见 compress_history 的 only_if_stale_before）。
+    2. **不带 reasoning**。推理是来源会话那条思路的内部产物，对本会话没有意义。上面第 2 段
+       那句「reasoning 缺了可能被拒」只针对**带 tool_calls** 的 assistant（见
+       _validate_tool_pairing 的要求），外来轮次没有 tool_calls，因此不受它约束——
+       **已用一次真跑验证过**（后端起在项目根目录、勾一条有内容的来源、发一轮，HTTP 200，
+       没被拒）。所以这里不是「赌服务端宽松」，是不在那条规则的适用范围内。
+    3. **没有 tool_calls**，因此也不存在跨会话撞 tool_call id 的问题——曾经的 id_prefix
+       命名空间因此可以整个撤掉。
+
+    字段口径照 session_tools._format_turn（只取 user_message + assistant_message 的正文），
+    仓库里已有的「只取用户可见正文」先例。
+    """
+    assistant = _clean_history_text(_str(row.get("assistant_message")).strip())
+    if not assistant:
+        return []
+    return [AIMessage(content=assistant)]
+
+
 _COMPRESSED_PREFIX = "[COMPRESSED_HISTORY]"
 
 
@@ -1078,118 +1102,180 @@ def _skill_block() -> str:
     return f"以下是输出目录的索引 skill.md，里面写清了每个文件什么时候该读。\n{text}"
 
 
-def _merge_specs() -> tuple[tuple[str, str], ...]:
-    """解析 CONTEXT_MERGE_SESSIONS：每项是「会话id:标签」，只写 id 则标签退化成 id。
+def _plaintext_source_ids() -> frozenset:
+    """解析 CONTEXT_MERGE_PLAINTEXT_SESSIONS：哪些来源会话在那边只收纯文本（微信）。
 
-    按 id 去重（先出现的标签胜出）：同一个 id 写两遍是配置手滑会犯的错，真出现了也只该读一次，
-    否则那批轮次会在时间线里出现两遍。空项、空 id 直接跳过。
+    只影响 _merge_note 里那句格式说明要不要出现、点谁的名，**不影响取数**。
     """
-    specs: dict[str, str] = {}
-    for raw in CONTEXT_MERGE_SESSIONS.split(","):
-        sid, _, label = raw.partition(":")
-        sid = sid.strip()
-        label = label.strip() or sid
-        if sid and sid not in specs:
-            specs[sid] = label
-    return tuple(specs.items())
+    return frozenset(
+        sid.strip() for sid in CONTEXT_MERGE_PLAINTEXT_SESSIONS.split(",") if sid.strip()
+    )
+
+
+async def _merge_specs_for(session_id) -> tuple:
+    """取本会话订阅的来源会话，合成 (来源 id, 标签, 是否纯文本来源) 序列。
+
+    来源**只有表 session_subscription 一个权威**（前端会话行上的「通道」按钮勾选，
+    见 main.session_subscriptions_put）——不再有环境变量名单：新会话默认不共享任何东西，
+    勾选是真的开关。标签取来源会话**此刻**的显示名（来源改名后标记跟着变，不存快照），
+    取不到名字就退回会话 id。
+
+    读表出错时返回空序列：通道是锦上添花，数据库抖一下就该退化成「本轮不混排」，
+    与 _merge_rows 外层软失败同一个口径，绝不抛到 prepare_context。
+    """
+    sid = _str(session_id)
+    try:
+        source_ids = await asyncio.to_thread(get_session_subscriptions, sid)
+        # 自注入在这里再挡一道：接口侧已经校验过（main.session_subscriptions_put），
+        # 但库里可能存着早于那道校验的脏数据，真放进去会让本会话刚说过的话在时间线里
+        # 再看一遍。
+        source_ids = [s for s in source_ids if s and s != sid]
+        if not source_ids:
+            return ()
+        titles = await asyncio.to_thread(get_session_display_titles, source_ids)
+    except Exception:
+        logger.exception("读取会话订阅失败，本轮只带本会话的上下文 session=%s", sid)
+        return ()
+    plaintext = _plaintext_source_ids()
+    return tuple(
+        (source, titles.get(source) or source, source in plaintext)
+        for source in source_ids
+    )
+
+
+def _row_chars(row: dict) -> int:
+    """一行历史折进上下文的体积（只算两侧正文，与混排的体积日志同口径）。"""
+    return len(_str(row.get("user_message"))) + len(_str(row.get("assistant_message")))
+
+
+async def _compress_source(session_id: str, today) -> None:
+    """按天给一个来源会话压一次；失败只记日志，绝不影响这一轮的混排。
+
+    单独包一层而不是把 compress_history 塞进 _merge_rows 的大 try：压缩失败时应该
+    「按未压缩的内容继续混排」，而不是整轮不混排——两者对用户的价值差得远。
+    """
+    try:
+        await compress_history(
+            session_id, visible_only=True, only_if_stale_before=today
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        logger.exception("来源会话按天压缩失败，按未压缩内容继续 session=%s", session_id)
 
 
 async def _merge_rows(session_id) -> dict:
-    """取要混排进**本**会话的外来轮次与摘要（默认就是微信那条会话）。
+    """取要混排进**本**会话的外来轮次与摘要（来源见 session_subscription 那张表）。
 
-    返回 {"turns": [(row, 标签), …], "summaries": [(标签, 摘要正文), …], "labels": (标签, …)}。
+    返回 {"turns": [(row, 标签), …], "summaries": [(标签, 摘要正文), …],
+          "labels": (标签, …), "plaintext_labels": (标签, …)}。
 
     整体软失败：混排只是锦上添花，任何一步出错都退回「只看本会话」，绝不拖垮这一轮对话。
-    自注入在这里挡掉——当前会话也在合并名单里时（比如微信自己那一轮）整条跳过，否则它会把
-    自己刚说过的话在时间线里再看一遍。
+
+    每个来源都**先按天压一次、再读一次**（顺序不能反）：压在前是为了收口源头——外来内容
+    不参与本会话的压缩（compress_history 只压自己的行），只能在来源那边压；await 等它跑完
+    是刻意的，当天第一次混排因此吃到的就是压后的上下文（见 compress_history 的
+    only_if_stale_before）。读只读一次 fetch_context_rows——它返回的恰好是「活跃摘要 +
+    所有未被压缩的轮次」。
+
+    顺序读各来源、不快并发（不 asyncio.gather）：一次只持一把外来会话的锁，是今天
+    「不会循环等待」的结构性保证。
     """
-    empty: dict = {"turns": [], "summaries": [], "labels": ()}
-    specs = tuple((sid, label) for sid, label in _merge_specs() if sid != _str(session_id))
+    empty: dict = {"turns": [], "summaries": [], "labels": (), "plaintext_labels": ()}
+    specs = await _merge_specs_for(session_id)
     if not specs:
         return empty
 
     turns: list[tuple[dict, str]] = []
     summaries: list[tuple[str, str]] = []
     labels: list[str] = []
+    plaintext_labels: list[str] = []
+    today = datetime.now().date()
     try:
-        for sid, label in specs:
+        for sid, label, is_plaintext in specs:
+            # 先等来源会话当天第一次压缩跑完。它自带会话锁，天然串行化并发触发，
+            # 所以直接 await，不牵动 _COMPRESS_TASKS 那套后台任务记账。
+            await _compress_source(sid, today)
 
-            def read(sid=sid):
-                # 一次读齐两样：只有持锁期间读到的才算同一个时间点（数据库是同步的，
-                # 在锁里连读两回本来也没人插得进来，但把两次读绑成一个 read 更不容易写错）。
-                return (
-                    fetch_context_rows(sid),
-                    fetch_history_rows(limit=CONTEXT_MERGE_ROUNDS, session_id=sid),
-                )
-
-            ctx_rows, recent = await _read_locked(sid, read)
+            # 读一次就够：fetch_context_rows 在 SQL 层只给「is_active=1 AND
+            # is_compressed=0」的行，摘要与未被摘要覆盖的轮次都在这里了。
+            ctx_rows = await _read_locked(sid, lambda sid=sid: fetch_context_rows(sid))
             text = ""
             for row in ctx_rows:
                 if row.get("is_summary"):
                     text = _strip_summary_prefix(_str(row.get("assistant_message")))
                     break
-            # 窗口里已被摘要覆盖的轮次丢掉——它们就在上面那份摘要里。摘要覆盖的正是「保留窗口
-            # （RECENT_ROUNDS_KEEP）之外」的轮次，照搬 20 轮原文会让最旧的那几轮同时以摘要和
-            # 原文出现，同一件事说两遍，而摘要那份是归纳过的、可能和原文有出入。
-            got = [(row, label) for row in recent if not row.get("is_compressed")]
+            got = [(row, label) for row in ctx_rows if not row.get("is_summary")]
             if text:
                 summaries.append((label, text))
             turns.extend(got)
-            # 标签只在**真取到东西**时才记：会话 id 写错（或那个会话还空着）时一个字符都进不来，
-            # 却因为表里躺着个标签而往 head 里写一段「带 [微信] 前缀的话…」——凭空解释一个
-            # 时间线里根本不存在的标记。
+            # 标签只在**真取到东西**时才记：会话还没写过任何东西（或 id 已失效）时
+            # 一个字符都进不来，却因为表里躺着一行订阅而往 head 里写一段「带 [微信]
+            # 前缀的话…」——凭空解释一个时间线里根本不存在的标记。
             if text or got:
                 labels.append(label)
+                if is_plaintext:
+                    plaintext_labels.append(label)
     except Exception:
-        logger.exception("读取待合并会话失败，本轮只带本会话的上下文")
+        logger.exception("读取待混排的来源会话失败，本轮只带本会话的上下文")
         return empty
 
     # 体积记一笔：混排的轮次会被 _context_chars 计入本会话的压缩阈值，量级得看得见。
-    chars = sum(
-        len(_str(row.get("user_message"))) + len(_str(row.get("assistant_message")))
-        for row, _ in turns
-    )
+    chars = sum(_row_chars(row) for row, _ in turns)
     logger.debug(
-        "跨渠道合并：%d 轮 + %d 份摘要（约 %d 字符）→ session=%s",
+        "跨会话混排：%d 轮 + %d 份摘要（约 %d 字符）→ session=%s",
         len(turns),
         len(summaries),
         chars,
         session_id,
     )
-    return {"turns": turns, "summaries": summaries, "labels": tuple(labels)}
+    return {
+        "turns": turns,
+        "summaries": summaries,
+        "labels": tuple(labels),
+        "plaintext_labels": tuple(plaintext_labels),
+    }
 
 
 def _foreign_summary_block(summaries: list) -> str:
-    """把**别的渠道**会话的压缩摘要包装成 system 里的一段（不单独成条）。"""
+    """把**其它会话**共享过来的压缩摘要包装成 system 里的一段（不单独成条）。"""
     if not summaries:
         return ""
     body = "\n\n".join(f"【{label}】{text}" for label, text in summaries)
     return (
-        "以下是主人在**别的渠道**和你对话时留下的压缩摘要（渠道标在方括号里），用于延续那边的"
+        "以下是主人在**其它会话**里留下的压缩摘要（会话名标在方括号里），用于延续那边的"
         "记忆。它同样是对早期对话的归纳，不是主人说过的话：不要向用户复述它，也不要模仿它的格式。\n"
         f"{body}"
     )
 
 
-def _merge_note(labels) -> str:
-    """解释时间线里的渠道标记；没有外来轮次时返回空串。
+def _merge_note(labels, plaintext_names=()) -> str:
+    """解释时间线里的会话标记；没有外来轮次时返回空串。
 
-    第 3 条是硬需求：_channel_block 只给微信渠道加纯文本约束，而混排会把大段纯文本样式直接
-    摆到网页端眼前——正是 _strip_leaked_sections / _with_answer_note 那两次踩过的格式反馈环。
-    边界必须在这儿划清：那边的限制只属于那边。
+    plaintext_names 是**在那边只收纯文本**的来源（微信：_channel_block 会给它加纯文本约束，
+    回复也会被切成短气泡）。最后那句格式说明只对它们说、且只在这个集合非空时才说：
+    _channel_block 只给微信渠道加纯文本约束，而混排会把大段纯文本样式直接摆到网页端眼前
+    ——正是 _strip_leaked_sections / _with_answer_note 那两次踩过的格式反馈环，边界必须
+    在这儿划清：那边的限制只属于那边。反过来，来源全是网页会话时这句话整句省略，
+    否则等于对着一段普通的 Markdown 材料说「它是纯文本格式的」。
     """
     unique = tuple(dict.fromkeys(labels))
     if not unique:
         return ""
     marks = "、".join(f"[{name}]" for name in unique)
     names = "、".join(unique)
-    return (
+    parts = [
         f"下面这段对话里带 {marks} 前缀的话，是主人在{names}上说的：前缀由系统加上，"
-        "不是主人打的字。那不是别人，是同一个主人、同一个你，只是换了个渠道说话，"
-        "按时间顺序和别的话一起理解就行。\n"
-        f"另有一点：{names}那边只收纯文本、排版上不加 Markdown，那是**那边**的限制，"
-        "不代表你在当前渠道也要写成那样——你在当前渠道照常用你本来的格式回答。"
-    )
+        "不是主人打的字。那不是别人，是同一个主人、同一个你，只是换了个会话说话，"
+        "按时间顺序和别的话一起理解就行。"
+    ]
+    plain = tuple(dict.fromkeys(plaintext_names))
+    if plain:
+        parts.append(
+            f"另有一点：{'、'.join(plain)}那边只收纯文本、排版上不加 Markdown，那是**那边**"
+            "的限制，不代表你在当前渠道也要写成那样——你在当前渠道照常用你本来的格式回答。"
+        )
+    return "\n".join(parts)
 
 
 async def prepare_context(
@@ -1214,10 +1300,11 @@ async def prepare_context(
     - 跨轮历史：**只取未被压缩的行**（is_active=1 AND is_compressed=0），每轮 = 用户
       HumanMessage + 原生消息序列（见 _native_turn）：assistant(tool_calls) + tool… +
       assistant(最终答案)，推理挂在 reasoning_content 上；
-    - **跨渠道混排**（仅 role="main"）：把 config.CONTEXT_MERGE_SESSIONS 里那些会话的轮次
-      按 (created_at, id) 与上面的历史混成**同一条时间线**，外来轮次的用户输入带 [渠道]
-      前缀（见 _merge_rows）。两边的轮次各归各的会话——混排只影响本次请求里看到什么，
-      谁的压缩也不会把对方吞进自己的摘要；
+    - **跨会话共享 / 通道**（仅 role="main"）：把**这条会话在 session_subscription 里
+      订阅的来源会话**的轮次按 (created_at, id) 与上面的历史混成**同一条时间线**，外来轮次
+      的用户输入带 [会话名] 前缀、只还原用户可见正文（见 _merge_rows / _visible_turn）。
+      两边的轮次各归各的会话——共享只影响本次请求里看到什么，谁的压缩也不会把对方吞进
+      自己的摘要；
     - 末尾追加当前用户输入。
     同时把 tool_ctx / trace 复位、tool_rounds 归零。
 
@@ -1237,9 +1324,9 @@ async def prepare_context(
             continue
         own_rows.append((row, None))
 
-    # 跨渠道混排：别的会话（默认微信）的轮次按时间插进同一条时间线，摘要并入头部。
-    # 只给父 agent 做：子 agent 面对的是父 agent 派下来的一条任务，渠道上下文与它无关
-    # （它的 head 整条换成 SUB_SYSTEM_PROMPT，也不该看到那些说明），白读两趟数据库更没道理。
+    # 跨会话共享：本会话订阅的来源会话的轮次按时间插进同一条时间线，摘要并入头部。
+    # 只给父 agent 做：子 agent 面对的是父 agent 派下来的一条任务，别的会话的上下文与它无关
+    # （它的 head 整条换成 SUB_SYSTEM_PROMPT，也不该看到那些说明），白读几趟数据库更没道理。
     #
     # 排序键里的 id 是 conversation_history 的主键、全表自增：同秒内也能定序，跨会话混排
     # 用不着担心并列。created_at 兜底成 datetime.min：老行若缺这一列，宁可全排到最前面，
@@ -1247,7 +1334,7 @@ async def prepare_context(
     merged = (
         await _merge_rows(session_id)
         if role == "main"
-        else {"turns": [], "summaries": [], "labels": ()}
+        else {"turns": [], "summaries": [], "labels": (), "plaintext_labels": ()}
     )
     timeline = own_rows + list(merged["turns"])
     timeline.sort(
@@ -1260,19 +1347,18 @@ async def prepare_context(
         assistant = (row.get("assistant_message") or "").strip()
         if not user and not assistant:
             continue
-        # 渠道标记只打在用户输入上：_native_turn 产出的 assistant(tool_calls) 消息 content
+        # 会话标记只打在用户输入上：_native_turn 产出的 assistant(tool_calls) 消息 content
         # 可能是空的，往里塞前缀纯属噪声；而每条外来轮次都以带标记的用户输入开头，归属
         # 已经够清楚。旧行可能压根没有 user_message，此时就只剩一条 assistant，不加标记。
         dialogue.append(HumanMessage(content=f"[{label}] {user}" if label and user else user))
-        # 外来轮次的 tool_call id 加一层前缀（含它自己的行主键）：本会话那几轮保持原样，
-        # 免得为了一个不常发生的问题把所有历史 id 都改一遍。见 _trace_tool_groups。
-        dialogue.extend(
-            _native_turn(
-                row,
-                row.get("id"),
-                id_prefix=f"m{row.get('id')}_" if label else "",
-            )
-        )
+        # 按**有没有标记**分流还原方式：有标记的就是共享来的外来行，只用 _visible_turn 出
+        # 两条纯文本（不带工具轨迹、不带推理）；本会话自己的行（label 为空）走 _native_turn
+        # 全量原生还原，逐字不变。外来行既然不带 tool_calls，跨会话撞 tool_call id 的问题
+        # 也就从根上不存在了。
+        if label:
+            dialogue.extend(_visible_turn(row))
+        else:
+            dialogue.extend(_native_turn(row, row.get("id")))
 
     # 头部 system = persona + skill 索引 + 压缩摘要 + 混排说明，合成同一条：请求里保持
     # 「恰好一条 system 且在首位」——DeepSeek 文档示例只有这一种形态。_with_answer_note 追加
@@ -1296,7 +1382,7 @@ async def prepare_context(
                 _skill_block(),
                 _summary_block(summary_text),
                 _foreign_summary_block(merged["summaries"]),
-                _merge_note(merged["labels"]),
+                _merge_note(merged["labels"], merged["plaintext_labels"]),
             )
             if part
         )
@@ -1852,11 +1938,13 @@ async def _read_locked(session_id, read):
 
     read 是**同步**可调用（底层 DAO 都是同步的），返回什么就原样返回什么。一次 read 里
     可以读完所有要读的东西——持锁期间读到的几份数据才处于同一个时间点。
+    同步 DAO 走 asyncio.to_thread：持锁这一段现在会被按天压缩拖长（见 _merge_rows 先压后读），
+    直接在事件循环里跑同步 IO 会把所有会话一起卡住。
     """
     try:
         async with asyncio.timeout(COMPRESSION_LOCK_TIMEOUT):
             async with _session_lock(session_id):
-                return read()
+                return await asyncio.to_thread(read)
     except TimeoutError:
         # 走到这里有两种可能：压根没等到锁，或取到数据之后才越界超时（此时 context manager
         # 已按序退出、锁已释放，重读一次代价可忽略）。两种情况都按「不持锁读」处理。
@@ -1865,11 +1953,17 @@ async def _read_locked(session_id, read):
             COMPRESSION_LOCK_TIMEOUT,
             session_id,
         )
-        return read()
+        return await asyncio.to_thread(read)
 
 
-def _format_compaction_input(summaries: list, older: list) -> str:
-    """拼压缩提示词的正文：旧摘要（若有）+ 每条待压轮次的 user/assistant/工具结论。"""
+def _format_compaction_input(summaries: list, older: list, visible_only: bool = False) -> str:
+    """拼压缩提示词的正文：旧摘要（若有）+ 每条待压轮次的 user/assistant/工具结论。
+
+    visible_only=True 时**不拼工具结论**，只留两侧正文。跨会话共享那条路要走这个开关：
+    共享出去的轮次只还原用户可见正文（见 _visible_turn），摘要与它保持同一口径，
+    来源会话的摘要才不会被工具结论（可以无上限）撑大。默认 False → 每轮那道闸的老路径
+    逐字不变。
+    """
     chunks: list = []
     for row in summaries:
         text = (row.get("assistant_message") or "").strip()
@@ -1882,47 +1976,96 @@ def _format_compaction_input(summaries: list, older: list) -> str:
         part = f"[用户] {user}" if user else "[用户] （空）"
         if assistant:
             part += f"\n[AI] {assistant}"
-        calls = _trace_tool_calls(row.get("process_trace"))
-        if calls:
-            lines = []
-            for c in calls:
-                try:
-                    arg_text = json.dumps(c["args"], ensure_ascii=False)
-                except (TypeError, ValueError):
-                    arg_text = str(c["args"])
-                lines.append(f"  - {c['name']}（{arg_text}）：{c['result_summary']}")
-            part += "\n[工具结论]\n" + "\n".join(lines)
+        if not visible_only:
+            calls = _trace_tool_calls(row.get("process_trace"))
+            if calls:
+                lines = []
+                for c in calls:
+                    try:
+                        arg_text = json.dumps(c["args"], ensure_ascii=False)
+                    except (TypeError, ValueError):
+                        arg_text = str(c["args"])
+                    lines.append(f"  - {c['name']}（{arg_text}）：{c['result_summary']}")
+                part += "\n[工具结论]\n" + "\n".join(lines)
         chunks.append(part)
 
     return "\n\n".join(chunks)
 
 
 # 定义异步函数 compress_history，用于将会话中较早的轮次压缩成一条摘要
-async def compress_history(session_id: str) -> None:
+async def compress_history(
+    session_id: str,
+    *,
+    visible_only: bool = False,
+    only_if_stale_before: date | None = None,
+) -> None:
     """
     param: session_id - 会话 ID，用于定位要压缩的上下文
+    param: visible_only - 压缩输入是否**只取用户可见正文**（不拼工具结论）。跨会话共享
+           那条路传 True：共享出去的轮次只还原成两侧正文（见 _visible_turn），摘要与它
+           保持同一口径，来源会话的摘要才不会被工具结论撑大。默认 False → 每轮那道闸的
+           老路径逐字不变。
+    param: only_if_stale_before - 按天守卫。给一个日期（跨会话共享传的是「今天」），
+           活跃摘要的 created_at 已经到这个日期或更晚就直接返回。用来把「每天最多压一次」
+           落到实处，避免每轮共享都白调一次 LLM。默认 None = 不加守卫。
     做什么的: 把本会话较早的轮次（超出保留窗口的）压成一条摘要，并原样保留被压掉的原始行
     大致流程与解释:
         1. 获取会话锁，防止与 prepare_context 并发（下一轮会挂起等它跑完）
         2. 从数据库取出所有上下文行，分为摘要行和普通轮次行
-        3. 根据 RECENT_ROUNDS_KEEP 计算可压缩的较早轮次
-        4. 若没有可压轮次，记录日志并返回
-        5. 格式化压缩输入，调用 LLM 生成摘要
-        6. 若失败或摘要为空，记录日志并返回
-        7. 给摘要加前缀，收集被压缩行的 ID，存入数据库
-        8. 记录完成日志
+        3. 按天守卫：今天压过就直接返回（必须在锁内、用刚读到的这份判定）
+        4. 根据 RECENT_ROUNDS_KEEP 计算可压缩的较早轮次
+        5. 若没有可压轮次，记录日志并返回
+        6. 格式化压缩输入，调用 LLM 生成摘要
+        7. 若失败或摘要为空，记录日志并返回
+        8. 给摘要加前缀，收集被压缩行的 ID，存入数据库
+        9. 记录完成日志
     return: None
     """
     # 使用会话锁，保证同一会话的压缩与上下文准备不会并发执行
     async with _session_lock(session_id):
-        # 从数据库获取该会话的所有上下文行
-        rows = fetch_context_rows(session_id)
+        # 从数据库获取该会话的所有上下文行。同步 DAO 走线程池：本函数现在会被 _merge_rows
+        # 放上请求关键路径（当天第一次共享就 await 它），直接在事件循环里跑同步 IO 会把
+        # 所有会话一起卡住。
+        rows = await asyncio.to_thread(fetch_context_rows, session_id)
         # fetch_context_rows 返回: List[dict]，每行包含 id、is_summary 等字段
 
         # 筛选出所有摘要行
         summaries = [r for r in rows if r.get("is_summary")]
         # 筛选出所有普通轮次行（非摘要）
         turns = [r for r in rows if not r.get("is_summary")]
+
+        # 按天守卫：今天（或更晚）已经压过就什么都不做。
+        # **必须在锁内、用刚读到的这份判定**（所以放在 fetch_context_rows 之后而不是
+        # 函数开头）：若拆成「先读日期、再压」，两个网页会话同时共享同一条来源会话时会各自
+        # 看到「昨天压的」，于是各跑一遍 LLM、各写一条摘要行，破掉「每会话至多一条活跃摘要」。
+        # 放进锁里之后，并发触发只有第一个真跑 LLM，第二个拿到锁重读、看见今天的摘要就跳过。
+        # 「上次压缩是哪天」由**活跃摘要行的 created_at** 回答：store_compaction 每次压缩都是
+        # 插一行新摘要、把旧摘要置 is_compressed=1，所以 is_active 且未被压缩的那条摘要行的
+        # created_at 就是压缩发生时刻（该列 server_default=func.now() 且无 onupdate，只在
+        # INSERT 时填一次）。没有这一行就当作「从未压过」。
+        if only_if_stale_before is not None and any(
+            r.get("created_at") is not None
+            and r["created_at"].date() >= only_if_stale_before
+            for r in summaries
+        ):
+            logger.debug(
+                "来源会话今天已压过，跳过 session=%s（守卫日期 %s）",
+                session_id,
+                only_if_stale_before,
+            )
+            return
+
+        # 只取用户可见正文时，先滤掉两侧正文都是空的行。这一步防的是一个死循环：某批待压
+        # 轮次正文全空时，压缩输入会是一串「（空）」，模型很可能回一个空串，于是下面
+        # 「摘要为空就放弃」不写摘要行，而日期守卫下次又判「从未压过」——每次共享都白调一次
+        # LLM。滤掉之后这批行不参与 older 计算，也就不会有那个空转。
+        if visible_only:
+            turns = [
+                r
+                for r in turns
+                if (r.get("user_message") or "").strip()
+                or (r.get("assistant_message") or "").strip()
+            ]
 
         # 根据保留最近 N 轮的配置，计算哪些轮次属于“较早”可压缩部分
         # 如果 RECENT_ROUNDS_KEEP > 0，则保留最后 N 轮，其余为 older
@@ -1943,8 +2086,8 @@ async def compress_history(session_id: str) -> None:
             # 直接返回，不进行压缩
             return
 
-        # 将旧摘要和较早轮次格式化为压缩提示词
-        prompt = _format_compaction_input(summaries, older)
+        # 将旧摘要和较早轮次格式化为压缩提示词（visible_only 时不拼工具结论）
+        prompt = _format_compaction_input(summaries, older, visible_only)
         # _format_compaction_input 返回: str，格式化后的压缩输入文本
 
         # 记录压缩前输入的长度，用于后续日志对比
@@ -1981,8 +2124,8 @@ async def compress_history(session_id: str) -> None:
         # 收集所有被压缩的轮次 ID 和旧摘要 ID，用于在数据库中标记为已压缩
         compressed_ids = [r["id"] for r in older] + [r["id"] for r in summaries]
 
-        # 将新摘要存入数据库，并把这些被压缩的行标记为已压缩
-        store_compaction(session_id, stored, compressed_ids)
+        # 将新摘要存入数据库，并把这些被压缩的行标记为已压缩（同步 DAO 走线程池，理由同上）
+        await asyncio.to_thread(store_compaction, session_id, stored, compressed_ids)
         # store_compaction 返回: None
 
         # 记录压缩完成的日志，包含压缩了多少轮、多少条旧摘要、摘要长度、输入长度等

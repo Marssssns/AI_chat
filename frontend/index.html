@@ -199,6 +199,97 @@
       text-align: center;
     }
 
+    /* ── 通道选择器（会话行「⇄」打开的订阅勾选窗） ──
+       文件里原本没有任何遮罩层，这是第一个：position:fixed + 独立 z-index。
+       只建一次、之后只切 display，免得每次开关都重新挂监听。 */
+    .cx-overlay {
+      position: fixed;
+      inset: 0;
+      z-index: 100;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      background: rgba(60, 40, 20, .38);
+    }
+    .cx-overlay.open { display: flex; }
+    .cx-modal {
+      width: 380px;
+      max-width: calc(100vw - 40px);
+      max-height: calc(100vh - 80px);
+      display: flex;
+      flex-direction: column;
+      background: #FFFCF4;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      box-shadow: 0 12px 40px rgba(90, 60, 20, .28);
+      overflow: hidden;
+    }
+    .cx-head {
+      padding: 14px 16px 10px;
+      font-size: 14px;
+      font-weight: 600;
+      color: var(--text);
+    }
+    .cx-hint {
+      padding: 0 16px 10px;
+      font-size: 12px;
+      line-height: 1.6;
+      color: var(--text-muted);
+    }
+    /* 勾选区可滚动：会话可能很多，固定高度的弹窗不能撑破视口 */
+    .cx-list {
+      flex: 1;
+      overflow-y: auto;
+      border-top: 1px solid var(--border);
+      border-bottom: 1px solid var(--border);
+      padding: 6px 0;
+      min-height: 60px;
+    }
+    .cx-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 8px 16px;
+      font-size: 13px;
+      color: var(--text);
+      cursor: pointer;
+    }
+    .cx-row:hover { background: rgba(201, 130, 46, .10); }
+    .cx-row input { accent-color: var(--accent); cursor: pointer; }
+    .cx-row .cx-row-title {
+      flex: 1;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .cx-row .cx-row-id { font-size: 11px; color: var(--text-muted); flex-shrink: 0; }
+    .cx-empty { padding: 14px 16px; font-size: 12px; color: var(--text-muted); text-align: center; }
+    .cx-foot {
+      display: flex;
+      justify-content: flex-end;
+      gap: 8px;
+      padding: 10px 16px 14px;
+    }
+    .cx-btn {
+      font: inherit;
+      font-size: 13px;
+      padding: 6px 16px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: #fff;
+      color: var(--text);
+      cursor: pointer;
+    }
+    .cx-btn:hover { background: var(--accent-soft); border-color: var(--accent); }
+    .cx-btn.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #fff;
+    }
+    .cx-btn.primary:hover { background: #b8742a; }
+    .cx-btn[disabled] { opacity: .55; cursor: default; }
+
     .sidebar-bottom {
       flex-shrink: 0;
       display: flex;
@@ -1260,20 +1351,54 @@
       return !!(m && m.role === "ai" && m.rowId == null);
     }
 
-    // 加载一个会话的消息：优先本地快照（含 trace）→ 后端 /history（结构化行）兜底。
-    // 重新进入同一会话时本地快照通常已最新；换设备/清缓存后走服务端重建。
+    // 把 /history 的结构化行折成 chatLog 条目（每行 = 用户 + AI，带 rowId 锚点）
+    function entriesFromHistory(rows) {
+      const entries = [];
+      for (const r of rows) {
+        if (!r) continue;
+        const u = (r.user_message || "").trim();
+        const a = (r.assistant_message || "").trim();
+        const rowId = typeof r.id === "number" ? r.id : null;
+        if (u) entries.push({ role: "user", text: u, rowId: rowId });
+        if (a) {
+          // 后端 process_trace 的 full_text 可能超长：写进本地快照前统一截断，
+          // 展示/落盘同一份截断副本（capTrace 幂等，DB 原样不受影响）。
+          const trace = capTrace(r.process_trace);
+          const entry = { role: "ai", text: a, rowId: rowId };
+          if (trace.length) entry.trace = trace;
+          entries.push(entry);
+        }
+      }
+      return entries;
+    }
+
+    // 一份 chatLog 里最大的行主键（没有锚点返回 -1）。用来判断服务端有没有
+    // 本地快照没见过的新轮次。
+    function maxRowId(log) {
+      let m = -1;
+      for (const e of log || []) {
+        if (e && typeof e.rowId === "number" && e.rowId > m) m = e.rowId;
+      }
+      return m;
+    }
+
+    // 加载一个会话的消息：本地快照先上屏（含 trace、秒开），再向服务端 /history
+    // 对一次账。本地快照只代表「上次在这个浏览器里看到的样子」——别的设备或渠道
+    // （微信）写进来的新轮次它不知道，所以不能有快照就直接 return。对账规则：
+    //   · 本地快照不可用（没有 rowId）→ 用服务端重建（老快照没有按钮锚点）；
+    //   · 服务端最新 rowId 比本地大 → 有本地没见过的轮次，按服务端重建；
+    //   · 否则本地照旧（可能比 /history 的 limit 更长，别反向截断）。
     async function loadSession(sid) {
       chatLog = [];
       messagesEl.innerHTML = "";
 
       const saved = normalizeLocalLog(readLocalLog(sid));
       // 快照里 AI 条目全都没有 rowId，说明它是「修改 / 重新生成」上线前落盘的：整段历史
-      // 都没有锚点，按钮一个都不会出现。这种快照改走服务端（/history 每行都带主键），
-      // 服务端拿不到时再退回它——离线时历史照常可见，只是没有按钮。
-      if (saved && !saved.some(lacksRowId)) {
+      // 都没有锚点，按钮一个都不会出现。这种快照改走服务端（/history 每行都带主键）。
+      const localUsable = !!(saved && !saved.some(lacksRowId));
+      if (localUsable) {
         chatLog = saved;
         chatLog.forEach(restoreLogEntry);
-        return;
       }
 
       // 服务端 /history：每行 = 用户 + AI（附 process_trace），结构化还原
@@ -1284,35 +1409,19 @@
         if (resp.ok) {
           const rows = await resp.json();
           if (Array.isArray(rows)) {
-            chatLog = [];
-            for (const r of rows) {
-              if (!r) continue;
-              const u = (r.user_message || "").trim();
-              const a = (r.assistant_message || "").trim();
-              // 行主键：这一轮的锚点，带下去后「修改 / 重新生成」按钮在重建的会话里也能用
-              const rowId = typeof r.id === "number" ? r.id : null;
-              if (u) {
-                const entry = { role: "user", text: u, rowId: rowId };
-                chatLog.push(entry);
-                bindLogEntry(renderUserBubble(u, rowId), entry);
-              }
-              if (a) {
-                // 后端 process_trace 的 full_text 可能超长：写进本地快照前统一截断，
-                // 展示/落盘同一份截断副本（capTrace 幂等，DB 原样不受影响）。
-                const trace = capTrace(r.process_trace);
-                const entry = { role: "ai", text: a, rowId: rowId };
-                if (trace.length) entry.trace = trace;
-                chatLog.push(entry);
-                bindLogEntry(renderStoredAiEntry(entry), entry);
-              }
+            const rebuilt = entriesFromHistory(rows);
+            if (!localUsable || maxRowId(rebuilt) > maxRowId(saved)) {
+              chatLog = rebuilt;
+              messagesEl.innerHTML = "";
+              chatLog.forEach(restoreLogEntry);
+              if (chatLog.length) saveHistory();
             }
-            if (chatLog.length) saveHistory();
           }
         }
       } catch (e) { /* 后端未启动：下面退回本地快照 */ }
 
-      if (messagesEl.querySelector(".row")) return;      // 服务端已重建完
-      if (saved) {                                       // 服务端不可用：旧快照总比空白强
+      if (messagesEl.querySelector(".row")) return;      // 已有内容（本地或服务端）
+      if (saved && !localUsable) {                       // 服务端不可用：旧快照总比空白强
         chatLog = saved;
         chatLog.forEach(restoreLogEntry);
       }
@@ -1408,10 +1517,15 @@
         item.appendChild(t);
         item.appendChild(tm);
 
-        // 行内动作：两个按钮都要 stopPropagation，否则点击会先冒泡到 item，
+        // 行内动作：按钮都要 stopPropagation，否则点击会先冒泡到 item，
         // 触发 switchSession 把会话切走（改名变成切会话，删除变成边切边删）。
         const actions = document.createElement("span");
         actions.className = "s-actions";
+        // 通道：把别的会话订阅进这一条（共享记忆）。空占位会话还没写过东西，
+        // 没有可共享的历史，但订阅本身是「以后也算」，所以一样允许打开。
+        actions.appendChild(sessionActionBtn("⇄", "通道（共享记忆）", false, () => {
+          openChannelPicker(s.id);
+        }));
         actions.appendChild(sessionActionBtn("✎", "重命名", false, () => {
           startRenameSession(s.id, item, t);
         }));
@@ -1505,6 +1619,178 @@
         }
       } catch (e) {
         if (!silent) alert("改名没能存到服务端（后端可能没启动）：" + e.message);
+      }
+    }
+
+    // ── 通道（共享记忆）选择器 ──────────────────────────────────────────
+    // 一条会话可以「订阅」别的会话：被订阅的来源会话的历史会被混排进这条会话的上下文
+    // （摘要并入头部 system，轮次带 [会话名] 前缀进时间线）。谁订阅谁只由后端那张
+    // session_subscription 表决定，前端这里只是一个勾选框。
+    //
+    // 写侧是**整体替换**：保存时把「此刻该有的完整来源清单」PUT 上去，不是增删指令。
+    // 所以勾选本身不发任何请求，只有点保存才写库（也就没有「勾了一半掉线」的中间态）。
+
+    let cxOverlay = null;        // 遮罩层只建一次，之后只切 class
+    let cxTargetSid = null;      // 本次打开的是哪条会话——保存途中被切走也认这一条
+    let cxSaveBtn = null;
+
+    function ensureChannelOverlay() {
+      if (cxOverlay) return cxOverlay;
+      const overlay = document.createElement("div");
+      overlay.className = "cx-overlay";
+
+      const modal = document.createElement("div");
+      modal.className = "cx-modal";
+      // 弹窗内部的点击不该被当成「点了遮罩空白处」，否则点勾选框就把窗关了
+      modal.addEventListener("click", (e) => e.stopPropagation());
+
+      const head = document.createElement("div");
+      head.className = "cx-head";
+      head.textContent = "通道 · 共享记忆";
+      const hint = document.createElement("div");
+      hint.className = "cx-hint";
+      hint.textContent =
+        "勾选的会话，它们说过的话会并进这条会话的上下文，算你在这儿说过的。" +
+        "反过来不成立——它们看不到这条会话。";
+      const list = document.createElement("div");
+      list.className = "cx-list";
+
+      const foot = document.createElement("div");
+      foot.className = "cx-foot";
+      const cancel = document.createElement("button");
+      cancel.type = "button";
+      cancel.className = "cx-btn";
+      cancel.textContent = "取消";
+      cancel.addEventListener("click", closeChannelPicker);
+      const save = document.createElement("button");
+      save.type = "button";
+      save.className = "cx-btn primary";
+      save.textContent = "保存";
+      save.addEventListener("click", saveChannelPicker);
+      foot.appendChild(cancel);
+      foot.appendChild(save);
+
+      modal.appendChild(head);
+      modal.appendChild(hint);
+      modal.appendChild(list);
+      modal.appendChild(foot);
+      overlay.appendChild(modal);
+      // 点遮罩空白处关闭：监听挂在遮罩上，弹窗内部的点击已经 stopPropagation
+      overlay.addEventListener("click", closeChannelPicker);
+      document.body.appendChild(overlay);
+
+      cxOverlay = overlay;
+      cxSaveBtn = save;
+      return overlay;
+    }
+
+    function closeChannelPicker() {
+      if (cxOverlay) cxOverlay.classList.remove("open");
+      cxTargetSid = null;
+      document.removeEventListener("keydown", onChannelKeydown);
+    }
+
+    function onChannelKeydown(e) {
+      if (e.key === "Escape") closeChannelPicker();
+    }
+
+    // 打开选择器：锁住 sid（保存途中切会话也认这一条），先画画骨架，再去拉已订阅集合。
+    async function openChannelPicker(sid) {
+      const overlay = ensureChannelOverlay();
+      cxTargetSid = sid;
+      const list = overlay.querySelector(".cx-list");
+      list.innerHTML = "";
+      const head = overlay.querySelector(".cx-head");
+      const target = sessions.find((s) => s.id === sid);
+      head.textContent = "通道 · 共享记忆" + (target ? "（" + target.title + "）" : "");
+
+      let checked = new Set();
+      let loadFailed = false;
+      try {
+        const resp = await fetch(
+          API_BASE_URL + "/sessions/" + encodeURIComponent(sid) + "/subscriptions"
+        );
+        if (!resp.ok) {
+          const detail = await resp.json().catch(() => null);
+          throw new Error((detail && detail.detail) || ("HTTP " + resp.status));
+        }
+        const data = await resp.json();
+        checked = new Set(data.source_session_ids || []);
+      } catch (e) {
+        loadFailed = true;
+        // 拉不到就当空：用户仍能勾选并保存（保存是整体替换，等于从零配一遍），
+        // 总比连窗都打不开强。但要告诉他这份「已勾选」是空的，别让他以为后端记的就是空。
+        alert("读取当前的通道设置失败（后端可能没启动）：" + e.message + "\n下面显示的是空配置。");
+      }
+
+      // 勾选行直接遍历已经加载好的会话列表，不再拉一次 /sessions；跳过目标自己
+      //（自己订阅自己等于把刚说过的话在时间线里再看一遍）。
+      for (const s of sessions) {
+        if (s.id === sid) continue;
+        list.appendChild(channelRow(s.id, s.title || s.id, checked.has(s.id)));
+      }
+      // 已订阅但不在本机会话列表里的来源（被删了、或别的设备建的）不渲染勾选框。
+      // 因为保存是整体替换，它们会在保存时被一并丢掉——这是可接受的自愈行为。
+      if (!list.children.length) {
+        const empty = document.createElement("div");
+        empty.className = "cx-empty";
+        empty.textContent = "没有别的会话可订阅";
+        list.appendChild(empty);
+      }
+      if (loadFailed) list.dataset.loadFailed = "1";
+      else delete list.dataset.loadFailed;
+
+      overlay.classList.add("open");
+      document.addEventListener("keydown", onChannelKeydown);
+    }
+
+    function channelRow(id, title, isChecked) {
+      const row = document.createElement("label");
+      row.className = "cx-row";
+      const box = document.createElement("input");
+      box.type = "checkbox";
+      box.value = id;
+      box.checked = !!isChecked;
+      const name = document.createElement("span");
+      name.className = "cx-row-title";
+      name.textContent = title;
+      name.title = id;
+      const sidLabel = document.createElement("span");
+      sidLabel.className = "cx-row-id";
+      sidLabel.textContent = id.length > 14 ? id.slice(0, 8) + "…" + id.slice(-4) : id;
+      row.appendChild(box);
+      row.appendChild(name);
+      row.appendChild(sidLabel);
+      return row;
+    }
+
+    // 保存：收集勾上的 id → PUT 整体替换。成功关窗，失败保留窗口（勾选还在，可重试）。
+    // 不做乐观更新：订阅状态不在侧边栏展示，弹窗每次打开都重新读一遍服务端。
+    async function saveChannelPicker() {
+      const sid = cxTargetSid;
+      if (!sid) return;
+      const sources = Array.from(
+        cxOverlay.querySelectorAll(".cx-list input:checked")
+      ).map((el) => el.value);
+      if (cxSaveBtn) cxSaveBtn.disabled = true;
+      try {
+        const resp = await fetch(
+          API_BASE_URL + "/sessions/" + encodeURIComponent(sid) + "/subscriptions",
+          {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ sources: sources }),
+          }
+        );
+        if (!resp.ok) {
+          const detail = await resp.json().catch(() => null);
+          throw new Error((detail && detail.detail) || ("HTTP " + resp.status));
+        }
+        closeChannelPicker();
+      } catch (e) {
+        alert("通道设置没能存到服务端：" + e.message);
+      } finally {
+        if (cxSaveBtn) cxSaveBtn.disabled = false;
       }
     }
 

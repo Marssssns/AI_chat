@@ -20,7 +20,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from filelock import FileLock, Timeout
 from langgraph.types import Command
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from backend.config import (
     DEFAULT_MEMORY_SOURCE,
@@ -36,6 +36,8 @@ from backend.database import (
     fetch_history_rows,
     fetch_turn_user_message,
     find_long_term_by_hash,
+    get_session_display_titles,
+    get_session_subscriptions,
     get_session_title,
     init_db,
     list_long_term_memories,
@@ -43,6 +45,7 @@ from backend.database import (
     reactivate_long_term,
     rename_session,
     rewind_session,
+    set_session_subscriptions,
     soft_delete_long_term,
     soft_delete_session,
     store_long_term,
@@ -747,6 +750,69 @@ def delete_session(session_id: str) -> dict:
     deleted = soft_delete_session(sid)
     logger.info("会话已删除 session=%s 作废轮数=%s", sid, deleted)
     return {"status": "deleted", "session_id": sid, "deleted_rows": deleted}
+
+
+class SessionSubscriptionSetRequest(BaseModel):
+    """通道订阅设置请求体：整体替换该会话的来源集合。"""
+
+    sources: list[str] = Field(default_factory=list)
+
+
+@app.get("/sessions/{session_id}/subscriptions")
+def session_subscriptions_get(session_id: str) -> dict:
+    """读这条会话当前订阅了哪些来源会话（前端通道选择器打开时用）。
+
+    sources 里回带来源会话**此刻**的显示名供前端显示（来源可能已经被改过名）。
+    空会话 id 直接 400——不像 /chat 的 _resolve_session_id 会现造一个 id：在这里造 id
+    等于静默配置一条根本不存在的会话。
+    """
+    sid = (session_id or "").strip()
+    if not sid:
+        raise HTTPException(status_code=400, detail="会话 ID 不能为空")
+    sources = get_session_subscriptions(sid)
+    titles = get_session_display_titles(sources)
+    return {
+        "target_session_id": sid,
+        "source_session_ids": sources,
+        "sources": [{"session_id": s, "title": titles.get(s) or s} for s in sources],
+    }
+
+
+@app.put("/sessions/{session_id}/subscriptions")
+def session_subscriptions_put(
+    session_id: str, req: SessionSubscriptionSetRequest
+) -> dict:
+    """设置这条会话的通道订阅：**整体替换**来源集合。
+
+    替换式而不是增删：选择器提交的是完整状态，替换天然幂等、没有顺序语义，也不可能存出
+    「前端看到的与库里存的不一致」。请求体里带的是这条会话**现在**应该订阅的完整清单。
+
+    清洗规则（都是静默丢弃、不报错）：
+      - 空串 / 只有空白；
+      - 自己订阅自己——组装上下文时本来就会挡掉（workflow._merge_specs_for），在这里
+        报错只会让前端多写一条「忽略这个错」的分支；
+      - 含 '#' 的会话 id——那是子 agent 的子会话（父id#tool_call_id），从不进会话列表，
+        也不可能是一个来源；
+      - 重复项（表的唯一约束挡着，去重只是为了让回显干净）。
+
+    **不检查来源会话是否存在**：来源还没写过任何东西（比如微信插件还没跑过）必须能被订阅，
+    与今天那份环境变量名单的做法一致；空来源、已软删的来源在取数那一步自然什么都取不到
+    （fetch_* 都过滤 is_active=1），按构造就是惰性的。**别把这条「修」成 404。**
+    """
+    sid = (session_id or "").strip()
+    if not sid:
+        raise HTTPException(status_code=400, detail="会话 ID 不能为空")
+
+    cleaned: list[str] = []
+    for raw in req.sources or []:
+        source = (raw or "").strip()
+        if not source or source == sid or "#" in source or source in cleaned:
+            continue
+        cleaned.append(source)
+
+    effective = set_session_subscriptions(sid, cleaned)
+    logger.info("通道订阅已更新 target=%s sources=%s", sid, effective)
+    return {"status": "ok", "target_session_id": sid, "source_session_ids": effective}
 
 
 # ── 前端静态页面路径（backend/../frontend/memory.html）──────────────

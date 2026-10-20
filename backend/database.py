@@ -9,7 +9,7 @@ import logging
 import re
 from datetime import datetime, timedelta
 
-from sqlalchemy import JSON, BigInteger, Column, DateTime, Float, Integer, String, Text, create_engine, inspect, or_, text, tuple_
+from sqlalchemy import JSON, BigInteger, Column, DateTime, Float, Integer, String, Text, UniqueConstraint, create_engine, inspect, or_, text, tuple_
 from sqlalchemy.dialects.mysql import LONGTEXT, MEDIUMTEXT, TINYINT
 from sqlalchemy.orm import declarative_base, sessionmaker
 from sqlalchemy.sql import func
@@ -150,6 +150,45 @@ class ConversationSession(Base):
     updated_at = Column(
         DateTime, nullable=False, server_default=func.now(), onupdate=func.now(),
         comment="最后改名时间",
+    )
+
+
+class SessionSubscription(Base):
+    """会话订阅表 session_subscription：target 会话把 source 会话的历史并进自己的上下文。
+
+    就是前端那个「通道」按钮勾出来的东西：一条会话可以订阅若干**来源会话**，组装上下文时
+    把来源的轮次按时间混进自己的时间线（见 workflow._merge_rows）。**这张表是来源的唯一
+    权威**——不再有环境变量名单。
+
+    不设外键：会话本身没有独立表、删除是软删（conversation_history.is_active=0），物理上
+    并不存在可引用的「会话」行。悬空行是有意的——软删的来源读出来是空的（fetch_* 都过滤
+    is_active=1），自动失效；真被恢复又能立刻生效。因此软删会话时也不级联清理这些行。
+
+    **不落库标签快照**：混排时那个 [会话名] 标记取自来源会话**当前**的显示名（见
+    get_session_display_titles），来源改名后标记跟着变。存快照就会重演
+    conversation_session 那条「名字改了旧名字还在」的毛病。
+    """
+
+    __tablename__ = "session_subscription"
+
+    id = Column(BigInteger, primary_key=True, autoincrement=True)
+    target_session_id = Column(
+        String(SESSION_ID_MAX_CHARS), nullable=False, index=True,
+        comment="订阅方会话 ID（把别人的历史并进这条会话）",
+    )
+    source_session_id = Column(
+        String(SESSION_ID_MAX_CHARS), nullable=False,
+        comment="来源会话 ID（被并入的历史所属会话）",
+    )
+    created_at = Column(DateTime, nullable=False, server_default=func.now(), comment="建立时间")
+
+    # 唯一约束让「去重」成为结构性的：整体替换退化成一次 DELETE + INSERT，
+    # 不会有读改写的竞态，也不可能存出两行一样的 (target, source)。
+    __table_args__ = (
+        UniqueConstraint(
+            "target_session_id", "source_session_id",
+            name="uq_session_subscription_target_source",
+        ),
     )
 
 
@@ -886,6 +925,113 @@ def list_sessions() -> list:
             }
         )
     return sessions
+
+
+# ── 会话订阅表 session_subscription 的数据访问（见 workflow._merge_rows）─────
+# 这张表是「通道」的来源，读它的地方只有一个：组装上下文前的 _merge_specs_for。
+# 它把关的是每轮父对话的热路径，所以按 target_session_id 走索引区间扫一次就够。
+
+
+def get_session_subscriptions(target_session_id: str) -> list[str]:
+    """取 target 会话订阅的来源会话 id，按建立顺序（表主键）返回。
+
+    只读不判存在性：来源会话还没写过任何东西也照样返回——空来源在取数那一步自然没有
+    内容可得，不需要在这里过滤（真过滤了，微信插件还没跑起来时反而勾不上）。
+    """
+    target = (target_session_id or "").strip()
+    if not target:
+        return []
+    with SessionLocal() as session:
+        rows = (
+            session.query(SessionSubscription.source_session_id)
+            .filter(SessionSubscription.target_session_id == target)
+            .order_by(SessionSubscription.id.asc())
+            .all()
+        )
+    return [row[0] for row in rows]
+
+
+def set_session_subscriptions(target_session_id: str, source_ids: list[str]) -> list[str]:
+    """整体替换 target 会话的订阅集合，返回真正落库的集合。
+
+    「整体替换」而不是增删：前端的勾选窗提交的是完整状态，替换式幂等、没有顺序语义、
+    也不可能存出与用户所见不一致的半截状态。清洗掉空串、自己订阅自己、重复项。
+    删除与插入在同一个事务里一次提交，中途失败不会留下半个集合。
+    """
+    target = (target_session_id or "").strip()
+    if not target:
+        return []
+    cleaned: list[str] = []
+    for raw in source_ids or []:
+        sid = (raw or "").strip()
+        if sid and sid != target and sid not in cleaned:
+            cleaned.append(sid)
+    with SessionLocal() as session:
+        session.query(SessionSubscription).filter(
+            SessionSubscription.target_session_id == target
+        ).delete(synchronize_session=False)
+        if cleaned:
+            session.add_all(
+                [
+                    SessionSubscription(target_session_id=target, source_session_id=sid)
+                    for sid in cleaned
+                ]
+            )
+        session.commit()
+    return cleaned
+
+
+def get_session_display_titles(session_ids: list[str]) -> dict[str, str]:
+    """批量取这些会话**此刻**的显示名，口径与 list_sessions 完全一致。
+
+    有 conversation_session 行就用那一行（用户改的名或首轮定名），没有就取该会话最早
+    一条活跃非摘要行的 user_message 过 _derive_title。一次 IN 查询拿完，避免混排时
+    按来源逐个查询（N+1）。
+
+    取不到名字的会话**不出现在返回值里**（不是给个空串）——调用方据此回退成会话 id，
+    这比让调用方去分辨「空串 vs 没有」少一处出错的地方。
+    """
+    ids = [sid for sid in dict.fromkeys(session_ids or []) if sid]
+    if not ids:
+        return {}
+    with SessionLocal() as session:
+        named = (
+            session.query(ConversationSession.session_id, ConversationSession.title)
+            .filter(ConversationSession.session_id.in_(ids))
+            .all()
+        )
+        titles = {
+            row.session_id: (row.title or "").strip()
+            for row in named
+            if (row.title or "").strip()
+        }
+        misses = [sid for sid in ids if sid not in titles]
+        if misses:
+            firsts = (
+                session.query(
+                    ConversationHistory.session_id.label("session_id"),
+                    func.min(ConversationHistory.id).label("first_id"),
+                )
+                .filter(
+                    ConversationHistory.session_id.in_(misses),
+                    ConversationHistory.is_active == 1,
+                    ConversationHistory.is_summary == 0,
+                )
+                .group_by(ConversationHistory.session_id)
+                .all()
+            )
+            if firsts:
+                messages = {
+                    row.id: row.user_message
+                    for row in session.query(
+                        ConversationHistory.id, ConversationHistory.user_message
+                    )
+                    .filter(ConversationHistory.id.in_([r.first_id for r in firsts]))
+                    .all()
+                }
+                for row in firsts:
+                    titles[row.session_id] = _derive_title(messages.get(row.first_id))
+    return titles
 
 
 # ── 长期记忆表 long_term_memory 的数据访问 ─────────────────────────────
