@@ -305,6 +305,10 @@ SUB_ANSWER_NOTE = (
 # ——都是每请求的元数据，不进 state（state 要可序列化，且节点间不需要共享它）。
 CHANNEL_WEB = "web"
 CHANNEL_WECHAT = "wechat"
+# 心跳的投递 worker 复用主图替主人主动发消息时走这条。它和微信是同一套输出约束
+# （纯文本、短句、不要 Markdown），但 persona 那边要能分辨“这是我自己醒过来说话，
+# 不是在回主人刚发的消息”——两者混在一起会让语气跑偏。
+CHANNEL_HEARTBEAT = "heartbeat"
 
 # 微信渠道的输出约定。与 ANSWER_NOTE 是**替代**关系而不是叠加：微信不渲染 Markdown，
 # 且回复会被插件按空行/句末标点切成短气泡，"面向用户的 Markdown 回答"那套要求在这里
@@ -357,8 +361,16 @@ def _channel_block(channel: str) -> str:
     和 persona 同一层，读到的位置最靠前；尾部约定则是「这次输出要守什么格式」。
     两者重复一句渠道说明是有意的——长 system 里关键约束说一遍容易淹掉。
     """
-    if channel != CHANNEL_WECHAT:
+    if channel not in (CHANNEL_WECHAT, CHANNEL_HEARTBEAT):
         return ""
+    if channel == CHANNEL_HEARTBEAT:
+        return (
+            "【当前渠道】这是你自己醒过来、主动跟主人说话，不是在回他刚发的消息。"
+            "你写出的内容会被切成多条短气泡发到他微信上，所以回复要短、要口语化、"
+            "不要用 Markdown 语法。具体格式见下面的【输出约定】。"
+            "另外：这次没有人问你任何事，所以不要以“你刚才说……”“回答你的问题”这类"
+            "接话的口吻开头，也不要复述系统给你的任务描述——像平时那样直接开口就行。"
+        )
     return (
         "【当前渠道】你现在是通过**手机微信**跟主人对话，不是网页。"
         "你写出的内容会被切成多条短气泡依次发到他手机上，所以回复要短、要口语化、"
@@ -1389,8 +1401,22 @@ async def prepare_context(
     if head:
         dialogue.insert(0, SystemMessage(content=head))
 
-    # 当前用户输入单独放在末尾（不重复进入历史块）
-    dialogue.append(HumanMessage(content=state["user_message"]))
+    # 当前用户输入单独放在末尾（不重复进入历史块）。
+    # 心跳那轮没有用户输入——state 里装的是系统给的意图。原样拼成 HumanMessage 会让模型
+    # 以为主人刚说了这句话，于是按「回答他」的语气开口。包一层内部提示，让它明白这是
+    # 自己醒来时看到的东西，而不是谁对它说的话。
+    if _get_channel(config) == CHANNEL_HEARTBEAT:
+        dialogue.append(
+            HumanMessage(
+                content=(
+                    "【内部提示·后台自检】你刚刚自己醒过来检查了一遍，发现这件事需要处理：\n"
+                    f"{state['user_message']}\n"
+                    "现在决定怎么跟主人说。没有人正在等你回答。"
+                )
+            )
+        )
+    else:
+        dialogue.append(HumanMessage(content=state["user_message"]))
 
     # 线上兜底：每一行还原时已各自校验过，这里再对整条请求验一次——跨行 id 串味、日后
     # 新增的拼接逻辑都只会在这一层露头。真报出来就是 400 前夜的信号，用 error 级别。
@@ -1401,6 +1427,24 @@ async def prepare_context(
             pairing,
             session_id,
         )
+
+    # 上下文体量诊断：只记一行，不改任何行为。空回复排查用（2026-11-02）。
+    try:
+        _chars = sum(len(_str(m.content)) for m in dialogue)
+        _think_chars = sum(
+            len(_str((m.additional_kwargs or {}).get("reasoning_content"))) for m in dialogue
+        )
+        logger.info(
+            "[上下文] session=%s 消息=%d 条 总字数=%d 其中推理=%d 外来轮次=%d 本轮输入=%d 字",
+            session_id,
+            len(dialogue),
+            _chars,
+            _think_chars,
+            len(merged["turns"]),
+            len(_str(state.get("user_message"))),
+        )
+    except Exception:
+        logger.exception("[上下文] 体量统计失败")
 
     return {
         "dialogue": dialogue,
@@ -1454,7 +1498,9 @@ def make_nodes(tool_node: ToolNode, llm_with_tools, role: str = "main"):
         model = llm_with_tools if rounds < MAX_TOOL_ROUNDS else llm
         model_messages = _with_answer_note(
             list(state.get("dialogue", [])) + list(state.get("tool_ctx", [])),
-            note=note_wechat if _get_channel(config) == CHANNEL_WECHAT else note_default,
+            note=note_wechat
+            if _get_channel(config) in (CHANNEL_WECHAT, CHANNEL_HEARTBEAT)
+            else note_default,
         )
 
         if emit is _noop:
@@ -1493,6 +1539,33 @@ def make_nodes(tool_node: ToolNode, llm_with_tools, role: str = "main"):
             final = _strip_or_keep(content)
             if final.startswith(sent) and len(final) > len(sent):
                 await emit("message", {"text": final[len(sent):]})
+
+        # 空回复诊断（2026-11-02）：只记不判，不改任何行为。
+        # 动机是「只有思考、没有正文」那批空回复——光看 think_content 分不清是模型
+        # 自己停（finish_reason=stop，模型侧行为）还是预算被思考吃光（length，调
+        # max_tokens 就能修）。所以把结束原因和 token 用量打出来。
+        # 只在「这一轮既没工具调用也没正文」时打 warning：那正好就是 ai_response
+        # 会变成空串的时刻，正常的轮次一句不吵。
+        if not calls and not _text_of(content):
+            try:
+                if emit is _noop:
+                    meta = dict(resp.response_metadata or {})
+                    usage = dict(getattr(resp, "usage_metadata", None) or {})
+                else:
+                    meta = dict((acc.response_metadata if acc is not None else None) or {})
+                    usage = dict(getattr(acc, "usage_metadata", None) or {})
+            except Exception:  # 诊断自己绝不能影响主流程
+                meta, usage = {}, {}
+            logger.warning(
+                "空回复诊断 session=%s rounds=%s finish=%s output_tokens=%s "
+                "reasoning_tokens=%s reasoning_chars=%s",
+                state.get("session_id"),
+                rounds,
+                meta.get("finish_reason"),
+                usage.get("output_tokens"),
+                (usage.get("output_token_details") or {}).get("reasoning"),
+                len(reasoning or ""),
+            )
 
         # 更新黑板：trace 记录本次推理（有工具时连前置正文一并记）；工具/答案二选一
         trace = list(state.get("trace", []))
@@ -1867,9 +1940,15 @@ def store_context(
     paused 事件要带 stored_id 回前端，「修改 / 重新生成」按它锚定行（database.rewind_session）。
     """
     trace = state.get("trace") or []
+    # 心跳那轮没有「主人的输入」，只有系统给的意图。原样落库会让历史里出现一条
+    # 主人从未说过的话（下次 prepare_context 会把它当主人原话回喂给模型）。
+    # 打成【心跳】前缀既保留「这轮为什么开始」，又一眼能看出不是主人说的。
+    user_text = state["user_message"]
+    if _get_channel(config) == CHANNEL_HEARTBEAT:
+        user_text = f"【心跳】{user_text.strip()}"
     try:
         stored_id = store_conversation(
-            state["user_message"],
+            user_text,
             state.get("ai_response", ""),
             process_trace=trace or None,
             session_id=state.get("session_id"),
@@ -2512,6 +2591,20 @@ def _build_sub_graph(sub_tools: list):
     return graph.compile()
 
 
+_BOUND_TOOLS: tuple = ()
+
+
+def get_bound_tools() -> tuple:
+    """主图当前绑定的工具实例，供心跳执行层复用。
+
+    必须是**同一批对象**而不是重新构造：MCP 工具的 coroutine 内部绑着启动时连上的
+    stdio 会话与写入门控，再造一份等于试图开第二个连接；而这些函数本身无状态，
+    两张图同时用同一批 StructuredTool 是安全的。
+    必须在 build_workflow() 之后调用——lifespan 里心跳是在它编译完之后才启动的。
+    """
+    return _BOUND_TOOLS
+
+
 async def build_workflow():
     """组装并编译 LangGraph 工作流（需在异步启动阶段调用一次）。
 
@@ -2648,4 +2741,7 @@ async def build_workflow():
     # 用内存版（进程内、零新增依赖、单进程 uvicorn 够用）；代价是服务重启后未决审批丢失，
     # 对应地 /answer 会拿 409。thread_id 复用 session_id（见 main.run_config），
     # 每轮结束后由端点 adelete_thread 清掉，避免整个对话历史都压在内存里。
+    # 心跳执行层复用同一批工具实例（见 get_bound_tools），所以要在收工前记下来。
+    global _BOUND_TOOLS
+    _BOUND_TOOLS = tuple(tools)
     return graph.compile(checkpointer=MemorySaver())

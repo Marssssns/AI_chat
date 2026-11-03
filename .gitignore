@@ -22,6 +22,8 @@ chroma_data/
 
 # ── 本地运行日志 / 调试脚本 / 接口测试脚手架 ──
 *.log
+# RAGAS 评测的运行产物（题目与脚本入库，跑出来的数据和报告不入库）
+eval/ragas_results/
 _ex_tools_probe.py
 _native_context_probe.py
 _todo_write_probe.py

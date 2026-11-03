@@ -55,5 +55,34 @@
             "max": 1800,
             "step": 30
         }
+    },
+    "umo": {
+        "description": "📬 主动推送的投递地址",
+        "type": "string",
+        "default": "",
+        "hint": "格式 `平台id:消息类型:会话id`，例如 `weixin_personal:FriendMessage:o9cq80xx@im.wechat`。平台id 是 AstrBot 平台配置里的 id（不是 type）。**填了它，插件一启动就能主动找你**；不填就只能等你先说一句话，因为主动发送时没有 event 对象可取地址。"
+    },
+    "heartbeat_enabled": {
+        "description": "💓 开启主动推送轮询",
+        "type": "bool",
+        "default": true,
+        "hint": "定时去 Ai_chat 后端拉「心跳攒下来要说的话」，然后主动发到上面那个地址。关掉只是不再主动说话，正常聊天不受影响。"
+    },
+    "heartbeat_poll_sec": {
+        "description": "🔁 轮询间隔（秒）",
+        "type": "int",
+        "default": 30,
+        "hint": "后端有心跳才拉得到东西，这里只是「多久问一次」。最小 5 秒。",
+        "slider": {
+            "min": 5,
+            "max": 600,
+            "step": 5
+        }
+    },
+    "internal_token": {
+        "description": "🔑 内部接口令牌",
+        "type": "string",
+        "default": "",
+        "hint": "必须与后端 `.env` 的 `HEARTBEAT_TOKEN` 一致。两边都留空时，后端只接受本机回环来的请求。"
     }
 }

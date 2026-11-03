@@ -10,6 +10,7 @@ import logging
 import os
 import re
 import secrets
+import socket
 import subprocess
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -143,6 +144,52 @@ def _start_astrbot() -> None:
         logger.exception("启动 AstrBot 失败；微信通道将不可用")
 
 
+# ── LM Studio：后端启动时一并拉起（心跳的判断层 / 整理层要调本地模型）────────
+# 心跳这两层都只连 127.0.0.1:1234，服务没起来整轮就直接失败（不退回远端，见
+# backend/heartbeat/judge.py 的 _build_llm），所以跟 AstrBot 一样顺手拉一把。
+#
+# 走 `lms server start`（官方 CLI）而不是直接开 GUI：GUI 是 Electron 应用，从
+# uvicorn 这个进程里 spawn 出来后活不过几秒（Start-Process / cmd start / --headless
+# 都试过），而且这里只需要那个 OpenAI 兼容接口，界面反而不需要。
+LMS_CLI = Path(os.environ.get("LMS_CLI") or (Path.home() / ".lmstudio" / "bin" / "lms.exe"))
+LM_STUDIO_PORT = 1234
+
+
+def _port_open(port: int) -> bool:
+    """探一下本机端口有没有人在听。同步阻塞 0.5 秒上限，只在启动时用一次。"""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.settimeout(0.5)
+        return sock.connect_ex(("127.0.0.1", port)) == 0
+
+
+def _start_lm_studio() -> None:
+    """拉起 LM Studio 的本地服务（幂等）。失败只记日志，不拖垮后端。
+
+    设 AICHAT_NO_LMSTUDIO=1 可整体跳过——例如想自己手动开 GUI 调试时。
+    """
+    if os.environ.get("AICHAT_NO_LMSTUDIO") == "1":
+        logger.info("AICHAT_NO_LMSTUDIO=1，跳过 LM Studio 启动")
+        return
+
+    if _port_open(LM_STUDIO_PORT):
+        logger.info("LM Studio 服务已在运行（端口 %s），跳过启动", LM_STUDIO_PORT)
+        return
+
+    if not LMS_CLI.is_file():
+        logger.warning("未找到 lms CLI（%s），跳过启动；心跳判断层将不可用", LMS_CLI)
+        return
+
+    try:
+        # 不等待：server 可能要几秒才起来，心跳那边自然会重试下一轮。
+        subprocess.Popen(
+            [str(LMS_CLI), "server", "start"],
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        logger.info("LM Studio 服务已拉起（端口 %s）", LM_STUDIO_PORT)
+    except Exception:
+        logger.exception("启动 LM Studio 失败；心跳判断层将不可用")
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """应用启动时建表（幂等）、执行长期记忆清理，并异步编译 LangGraph 工作流。
@@ -154,6 +201,9 @@ async def lifespan(app: FastAPI):
     # 放在最前：AstrBot 要花几秒才连上微信，先把它甩出去，让它和下面的建表、工作流编译
     # 并行跑。它是纯 fire-and-forget，不 await——AstrBot 起不来不该拖住后端。
     _start_astrbot()
+    # 同上：LM Studio 的 server 也要几秒才就绪，先甩出去，别挡后面的建表和工作流编译。
+    # 判断层 / 整理层每轮都会重连，起来晚一点不影响。
+    _start_lm_studio()
 
     init_db()
     if RAG_ENABLED:
@@ -180,7 +230,21 @@ async def lifespan(app: FastAPI):
 
     if RAG_ENABLED:
         _preload_rag_models()   # 预热两个嵌入模型，消除首次使用记忆的加载卡顿
-    yield
+
+    # 心跳调度器：跟在主图之后启动（它要复用 build_workflow 里那批工具实例，
+    # 见 workflow.get_bound_tools），且在 uvicorn 的主 loop 上跑——不是线程也不是子进程，
+    # 理由见 backend/heartbeat/scheduler.py 的模块 docstring。
+    from backend.heartbeat.scheduler import scheduler as heartbeat_scheduler
+
+    heartbeat_scheduler.start(app.state.workflow, app.state.checkpointer)
+
+    try:
+        yield
+    finally:
+        # 原版 yield 后面是空的，进程退出时直接丢掉挂着的任务；心跳是常驻后台任务，
+        # 不显式收掉会在 --reload 重跑 lifespan 时越积越多，也会让 asyncio.run 在
+        # 关闭时打印「Task was destroyed but it is pending」。
+        await heartbeat_scheduler.stop()
 
 
 app = FastAPI(title="AI 对话系统", lifespan=lifespan)
@@ -286,6 +350,76 @@ async def _purge_thread(request: Request, session_id: str) -> None:
         await saver.adelete_thread(session_id)
     except Exception:
         logger.exception("清理检查点失败 session=%s", session_id)
+
+
+# ── 心跳内部接口 ────────────────────────────────────────────────────────
+# 只给同机的 AstrBot 插件调用，不属于前端 API 面。鉴权走共享 token（.env 的
+# HEARTBEAT_TOKEN）：没配 token 时退化成「只允许本机回环」，避免 uvicorn 绑 0.0.0.0
+# 时把发送队列暴露给局域网。
+
+
+def _require_internal(request: Request) -> None:
+    from backend.heartbeat.config import HEARTBEAT_TOKEN, HEARTBEAT_TOKEN_HEADER
+
+    if HEARTBEAT_TOKEN:
+        got = request.headers.get(HEARTBEAT_TOKEN_HEADER, "")
+        if not secrets.compare_digest(got, HEARTBEAT_TOKEN):
+            raise HTTPException(status_code=403, detail="invalid internal token")
+        return
+    host = (request.client.host if request.client else "") or ""
+    if host not in ("127.0.0.1", "::1", "localhost"):
+        raise HTTPException(status_code=403, detail="internal token not configured")
+
+
+class OutboxAckRequest(BaseModel):
+    id: int
+    status: str = "sent"          # sent / failed
+    error: str | None = None
+
+
+@app.get("/internal/outbox")
+async def internal_outbox(request: Request, after_id: int = 0, limit: int = 20):
+    """微信插件拉取待发消息。只给 ready——pending 还在等 worker 生成文案。"""
+    _require_internal(request)
+    from backend.heartbeat import store as hb_store
+
+    limit = max(1, min(limit, 50))
+    items = await asyncio.to_thread(hb_store.list_ready, after_id, limit)
+    next_after = items[-1]["id"] if items else after_id
+    return {"items": items, "next_after_id": next_after}
+
+
+@app.post("/internal/outbox/ack")
+async def internal_outbox_ack(request: Request, payload: OutboxAckRequest):
+    """插件发完（或发失败）后回执。"""
+    _require_internal(request)
+    from backend.heartbeat import store as hb_store
+
+    if payload.status == "sent":
+        await asyncio.to_thread(hb_store.mark_sent, payload.id)
+    elif payload.status in ("failed", "skipped"):
+        await asyncio.to_thread(hb_store.mark_terminal, payload.id, payload.status, payload.error)
+    else:
+        raise HTTPException(status_code=400, detail=f"unknown status: {payload.status}")
+    return {"ok": True}
+
+
+@app.post("/internal/heartbeat/trigger")
+async def internal_heartbeat_trigger(request: Request):
+    """手动叫醒一次。"""
+    _require_internal(request)
+    from backend.heartbeat.scheduler import scheduler as hb_scheduler
+
+    hb_scheduler.trigger_now("api")
+    return {"ok": True, "status": hb_scheduler.status()}
+
+
+@app.get("/internal/heartbeat/status")
+async def internal_heartbeat_status(request: Request):
+    _require_internal(request)
+    from backend.heartbeat.scheduler import scheduler as hb_scheduler
+
+    return hb_scheduler.status()
 
 
 async def _stream_workflow(
