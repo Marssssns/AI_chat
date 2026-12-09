@@ -1,88 +1,106 @@
 # AI 陪伴对话系统
 
-基于 **LangGraph** 的 AI 陪伴对话系统，实现用户与 AI 之间的实时对话。前端为纯 HTML/CSS/JS 的简洁对话框（暖黄色系，参考 DeepSeek 对话框布局），后端为 **FastAPI + LangGraph** 工作流。
+一个带人格、有长期记忆、能自己找事做的 AI 陪伴助手：聊天主页 + 计划管理 + 记忆收纳盒，后端是一套 LangGraph 工作流，网页 + QQ 两个入口。
 
-> 说明：仅前端视觉风格参考 DeepSeek 官网，后端采用 LangGraph 独立实现，与 DeepSeek 官方无关。
+A LangGraph-powered AI companion with a persistent persona, long-term memory, and a scheduled heartbeat that lets it reach out on its own initiative. Chinese-first; the codebase is documented in Chinese.
 
-这是 **AI「朝武芳乃」** 的对话系统，后端基于 **LangGraph + FastAPI**，前端为纯 HTML/CSS/JS 单页（暖黄色系）。除短期对话记忆（MySQL `conversation_history`）外，新增 **RAG 长期记忆系统**：通过语义分块 + Chroma 向量库存储「值得长期记住的知识」，AI 在对话中通过真实函数调用自主检索并引用来源。
+![聊天页](.github/assets/chat.png)
+
+## 这是什么
+
+不是「套一层 API 的聊天框」。这个项目真正在解决的是**陪伴类 AI 的四个工程问题**：
+
+| 问题 | 这里的做法 |
+|---|---|
+| 聊久了会失忆 | 短期靠 MySQL 逐轮落库，长期靠 Chroma 语义检索；用户说「记住」它自己判断要不要存 |
+| 会话之间互不相通 | 网页、QQ 是两条独立会话，靠 `list_conversations` / `recall_recent` 主动跨会话回忆，也可以手动订阅别的会话 |
+| 上下文会撑爆 | 到阈值自动压缩成摘要，保留最近 10 轮原文；压缩是单独一次 LLM 调用，不打断当前对话 |
+| 只会被动应答 | 心跳调度器定时醒来，读清单 → 判断要不要干活 → 生成一句话主动发到 QQ |
+
+![计划管理](.github/assets/plan.png)
+![记忆收纳盒](.github/assets/memory.png)
+
+前端是纯 HTML/CSS/JS 三个单页（无框架、无构建步骤），暖黄色系。后端 **FastAPI + LangGraph**。
+
+> 仅前端视觉风格参考 DeepSeek 官网，后端采用 LangGraph 独立实现，与 DeepSeek 官方无关。
 
 ## 目录结构
 
 ```
-project/
+AI_chat/
 ├── backend/
-│   ├── main.py            # FastAPI 入口：/chat、/memory、/store-memory 等路由
-│   ├── workflow.py        # LangGraph 工作流（带 retrieve_memory 工具调用的循环）
-│   ├── database.py        # SQLAlchemy ORM 模型与数据访问（对话历史 + 会话名 + 长期记忆 + 文件索引）
-│   ├── config.py          # 配置（人格提示词、API Key、DB、RAG、模型下载端点）
-│   └── rag/               # RAG 子包
-│       ├── chunker.py     # SemanticChunker 语义分块器（bge-small-zh-v1.5）
-│       ├── embeddings.py  # 本地嵌入器 LocalEmbedder（bge-large-zh-v1.5，Chroma 兼容）
-│       ├── chroma_store.py# Chroma 持久化访问层（增/查/删、写锁）
-│       └── tools.py       # retrieve_memory 工具（@tool，经 ChatOpenAI.bind_tools 绑定）
+│   ├── main.py             # FastAPI 入口：路由、SSE 流、审批中断、会话管理
+│   ├── workflow.py         # LangGraph 工作流：父图 + 子 agent 子图、工具装配、上下文压缩
+│   ├── database.py         # SQLAlchemy ORM：对话历史、会话名、订阅关系、长期记忆、资料库卡片
+│   ├── config.py           # 全部可调参数的集中出口（都可用环境变量覆盖）
+│   ├── agent_tools.py      # todo_write：模型的自我规划工具
+│   ├── session_tools.py    # 跨会话回忆：list_conversations / recall_recent / recall_gist
+│   ├── web_tools.py        # 无头浏览器抓取：渲染后取正文、虚拟列表滚动累积
+│   ├── llm_patch.py        # 给 ChatOpenAI 打的小补丁（流式 chunk 的用量统计等）
+│   ├── sse.py              # SSE 事件的统一编码
+│   ├── rag/                # 长期记忆：语义分块、本地嵌入、Chroma 访问、文件读写工具
+│   ├── viking/             # 资料库：目录摘要 → 卡片 → 向量库，带增量写入
+│   └── heartbeat/          # 心跳：调度器、执行图、投递队列、任务清单
 ├── frontend/
-│   ├── index.html         # 聊天页（单页 HTML，CSS/JS 内联）
-│   └── memory.html        # 长期记忆存库页（同风格，提交 source/topic/content）
-├── MCP/                   # 文件读取 MCP 服务器（FastMCP，Excel/PDF/PPT/Word）
-│   ├── server.py          # python -m MCP.server 启动，@mcp.tool() 暴露 read_file 等
-│   └── file_handlers.py   # 各格式解析器 + FileCache
-├── vendor/
-│   └── markdown-writer-mcp/  # 文件写入 MCP 服务器（Go 源码，见下）
-├── bin/                   # Go 编译产物（gitignore；缺失时只降级不报错）
-├── chroma_data/           # Chroma 向量库持久化目录（首次入库自动创建）
-├── requirements.txt       # Python 依赖
-└── README.md
+│   ├── index.html          # 聊天页（单页，CSS/JS 内联，无构建步骤）
+│   ├── plan.html           # 计划管理页（日/周/月/年四档独立视图）
+│   └── memory.html         # 记忆收纳盒页（手动存入长期记忆）
+├── MCP/                    # 文件读取 MCP 服务器（FastMCP，Excel/PDF/PPT/Word）
+├── eval/                   # 评测：promptfoo 配置、RAGAS 题集、消融实验脚本
+├── requirements.txt        # Python 依赖
+├── .env.example            # 配置模板（真实密钥不进仓库）
+└── AGENTS.md               # 本项目的开发约定
+
+本地运行产生、不入库：vendor/（三份上游 MCP 源码）、bin/（Go 编译产物）、
+chroma_data/（向量库）、viking_data/（资料库）  —— 见「需要额外准备的东西」
 ```
 
-## 后端启动
+## 快速开始
 
-1. 安装依赖（建议使用虚拟环境）：
+前端不需要任何构建。后端三步：装依赖、配 `.env`、起服务。
 
-   ```bash
-   pip install -r requirements.txt
-   ```
+```bash
+# 1. 依赖（建议虚拟环境）
+python -m venv .venv
+.venv\Scripts\pip install -r requirements.txt
 
-2. 配置（可选，默认值见 `config.py`）：
+# 2. 配置：复制模板后填 API Key
+copy .env.example .env
 
-   - `OPENAI_API_KEY` / `OPENAI_BASE_URL` / `MODEL_NAME`：大模型 API（默认走 DeepSeek）
-   - `MODEL_OFFLINE=1`：强制离线，只用本地缓存加载嵌入模型（避免镜像联网探测超时，首次下载后建议开启）
-   - `RAG_EMBED_MODEL` / `SPLIT_EMBED_MODEL`：存储/检索与语义分块使用的 bge 模型
-   - `WRITE_OUTPUT_DIR`：AI 唯一可写的目录（默认 `ai_output/`，本地 `.env` 里指到桌面）
+# 3. 启动（必须在项目根目录，backend. 是包导入前缀）
+.venv\Scripts\python -m uvicorn backend.main:app --host 127.0.0.1 --port 8000
+```
 
-2.5 构建文件写入服务器（**可选**，只需一次，需要 Go 1.23+）：
+> 首次启动会联网下载 bge 嵌入模型（约 400MB）。国内可先设 `HF_ENDPOINT=https://hf-mirror.com`；
+> 下过一次之后设 `MODEL_OFFLINE=1` 就不再探测网络。
 
-   ```bash
-   cd vendor/markdown-writer-mcp
-   go build -o ../../bin/markdown-writer-mcp.exe ./cmd/markdown-writer-mcp
-   ```
+打开 `http://127.0.0.1:8000/` 即可聊天。三个页面：`/` 聊天、`/plan` 计划管理、`/memory` 记忆收纳盒。
 
-   > 不构建也能正常启动：写文件是可选增量能力，缺二进制只记一条 warning 并跳过
-   > `write_file` / `append_file` 的绑定，读取等其它能力不受影响（与文件**读取**服务器「连接失败即启动报错」的约定不同）。
-   > 完全不想用就设 `MCP_MARKDOWN_WRITER_ENABLED=0`。
+**数据库**：需要一个 MySQL 库（默认 `ai_memory`），连接串在 `.env` 里配，表由启动时自动建。
 
-3. 需在 MySQL 建库（默认连接 `ai_memory` 库，账号密码见 `config.py` 的 `DB_*`），表由启动时自动创建。
+## 需要额外准备的东西（都是可选的）
 
-4. 启动服务（**在项目根目录运行**，即 `D:\Ai_chat`）：
+下面每一项缺了都**只降级、不阻止启动**——对应能力不绑定，其余照常工作。
 
-   ```bash
-   # Windows（首次运行若需联网下载 bge 模型，可先配置 HF_ENDPOINT 镜像）
-   .venv\Scripts\python -m uvicorn backend.main:app --host 127.0.0.1 --port 8000
-   ```
+| 能力 | 缺了会怎样 | 怎么补 |
+|---|---|---|
+| 写文件（`write_file` / `append_file`） | 模型只剩只读文件能力 | 把 [markdown-writer-mcp](https://github.com/robertbagge/markdown-writer-mcp) 源码放回 `vendor/markdown-writer-mcp/`，`go build -o bin/markdown-writer-mcp.exe ./cmd/markdown-writer-mcp` |
+| 联网搜索（`search` / `fetchWebContent`） | 没有搜索工具 | 放回 `vendor/open-websearch/` 的 `package.json`，`npm install --prefix vendor/open-websearch --omit=dev` |
+| 时间/抓 URL（官方 MCP 参考服务器） | 模型没有时间感知 | 放回 `vendor/mcp-servers/`（[官方仓库](https://github.com/modelcontextprotocol/servers)），再 `pip install tzlocal markdownify readabilipy protego` |
+| 网页渲染抓取 | 抓不到全靠 JS 渲染的 SPA 页面 | `npm install -g agent-browser` |
+| 心跳主动发言 | 定时任务不跑 | 默认就是开的；`.env` 里 `HEARTBEAT_ENABLED=0` 可关，详见 `HEARTBEAT_PLAN.md` |
+| QQ 通道 | 只有网页一个入口 | `AstrBot/AstrBot/data/plugins/fangnai_qq/`（AstrBot 插件，轮询 `/internal/outbox`） |
 
-   > 必须在项目根目录用 `backend.main:app` 启动（`backend.` 是包导入前缀，`cd backend` 会报 ModuleNotFoundError）。
+从零复刻时最省事的判断是：**只想要聊天，`pip install` 之后就能跑**；其余按需要逐项补。
 
-## 前端打开
+## 聊天页的几个操作
 
-后端启动后直接访问页面（FastAPI 提供静态页面）：
-
-- 聊天页：`http://127.0.0.1:8000/`
-- 长期记忆存库页：`http://127.0.0.1:8000/memory`
-
-前端默认请求 `http://127.0.0.1:8000`（`index.html` / `memory.html` 顶部的 `API_BASE_URL` 可改）。后端已开启 CORS。
-
-聊天页交互：AI 回复气泡**外**的右下角有「修改 / 重新生成」两个按钮（平时淡显，悬停该轮变亮）——
+AI 回复气泡**外**的右下角有「修改 / 重新生成」两个按钮（平时淡显，悬停该轮变亮）——
 修改＝就地编辑这一轮你发的那条消息，重新生成＝输入不变重答一次，两者都会把该轮及其之后的历史作废重来。
 生成期间输入框右侧的**发送按钮会变成暂停按钮**：暂停＝优雅取消本轮（不落库、不可续跑）。
+
+会话列表里每条会话都能点「⇄」设置**通道（共享记忆）**：勾上的来源会话，它那边聊过的内容会并进
+当前会话的上下文。默认什么都不共享——这一版起外部通道不再自动注入，每条会话都要自己勾一次。
 
 ## 接口说明
 
@@ -138,7 +156,7 @@ checkpointer 持久化图状态，代价远大于收益）；被暂停的一轮�
 用户手动改（`PATCH`），或**首轮落库时定名**——`store_conversation` 写完第一轮就调
 `freeze_derived_title`，把该会话此刻显示的派生标题写死一行（`only_if_unnamed` 语义：已有行一律不动）。
 定死之后 `GET /sessions` 就认行、不再现算，于是「重新生成首轮」把该会话最早一轮作废
-（`rewind_session`）也不会让名字跟着变；微信插件报「微信」时带 `only_if_unnamed`，重启也不会覆盖
+（`rewind_session`）也不会让名字跟着变；QQ 插件报「QQ」时带 `only_if_unnamed`，重启也不会覆盖
 用户手动改的名。删除是**软删**：只把该会话全部历史行的 `is_active` 置 0，行留在库里可审计，
 同时从上下文组装、`/history`、`/sessions` 三处一起消失。生成中不允许删除（返回 409）——否则本轮
 会在此之后落库，留下一个「删了却又多出一轮」的半删状态。
@@ -151,9 +169,9 @@ checkpointer 持久化图状态，代价远大于收益）；被暂停的一轮�
 `conversation_history` 聚合出来的、删除又是软删，物理上没有可引用的「会话」行；悬空行是
 有意的：来源被软删后读出来是空的、自动失效，恢复回来又立刻生效。来源的**标签**在拼上下文
 时从该会话**当前**的显示名现取（改名后标记跟着变，不存快照）。
-**这一版起微信不再自动注入**：以前来源写死在环境变量名单里，现在**只有这张表说了算**，
+**这一版起外部通道不再自动注入**：以前来源写死在环境变量名单里，现在**只有这张表说了算**，
 每条会话（包括所有老会话）都要在会话行的「⇄」里手动勾一次才共享，清空勾选就是真的
-什么都不共享。订阅允许指向一个还没写过任何东西的会话 id（比如微信插件还没跑过），
+什么都不共享。订阅允许指向一个还没写过任何东西的会话 id（比如 QQ 插件还没跑过），
 `PUT` 因此**不校验来源是否存在**——这是接口契约，不是漏改。
 
 被订阅的来源会话会在**共享的那一刻**被按天压缩一次（当天已压过就跳过，只调一次 LLM）：
@@ -165,18 +183,128 @@ checkpointer 持久化图状态，代价远大于收益）；被暂停的一轮�
 
 ## 工作流说明
 
-LangGraph 工作流包含 3 个节点：**接收用户输入 → 调用大模型 → 存储上下文**。
+**不是一条直线，而是「父图 + 子图」两层循环。**
 
-1. **接收用户输入** —— 组装完整消息列表：`[system 人格提示词] + [短期历史（最近 20 轮，取自 MySQL conversation_history）] + [当前 user 消息]`；
-2. **调用大模型（带工具调用循环）** —— 按 langchain 标准调用（`ChatOpenAI.bind_tools([retrieve_memory])` 后 `llm_with_tools.invoke(messages)`，工具执行是独立的图节点 `execute_tools`）；
-   - AI 自行判断是否需要检索长期记忆（非每次必调，单轮最多 `MAX_TOOL_ROUNDS`=2 次工具调用）；
-   - 模型返回 `tool_calls` 时：`execute_tools` 节点执行 `retrieve_memory`（去 Chroma 语义检索 Top-K），把结果以 `ToolMessage` 紧跟用户问题注入，保留【来源】【主题】标注，再带回去继续请求；
-   - 超过工具轮上限后改用未绑定工具的 `llm` 强制直接作答；
-3. **存储上下文** —— 将本轮对话写入 MySQL。
+父图四个节点，跑一条消息：
 
-长期记忆中「对话原文」存于 `conversation_history`，值得长期保留的知识经语义分块后存于 Chroma（`chroma_data/`），原文溯源与软删除由 `long_term_memory` 表管理。检索到的记忆允许芳乃在回答中引用出处。
+1. `prepare_context` —— 组装消息列表：系统人格提示词 + 短期历史（MySQL 最近若干轮）+ 订阅来的跨会话内容 + 本次用户消息；
+2. `think_node` —— 绑了工具地调一次模型。模型吐 `tool_calls` 就把 tool 消息交出去，吐正文就直接结束这一轮；
+3. `tools_node` —— 执行工具。`delete_file` 在这里会 `interrupt()` 把整轮挂起，等前端点「同意」；其余工具正常返回；
+4. `store_context` —— 本轮落库，然后检查是否要压缩历史。
 
-## 文件工具（MCP）
+`think_node → tools_node → think_node` 这条边构成工具循环，上限 `MAX_TOOL_ROUNDS`（默认 10）。超了之后
+换成不带工具的 `llm` 强制作答——避免模型在工具里无限打转。
+
+**子 agent** 是同一套节点形状的缩水版图（`_build_sub_graph`，不挂 checkpointer）：`task` 工具被调用时
+起一个子会话，跑完把结果作为工具返回值给父。子图**故意不带 checkpointer**——它没有 interrupt，
+一旦父图的暂停语义漏进子图，取消上下文会跟着污染。子图和父图共享同一份工具表，差别只在
+`_PARENT_ONLY_TOOL_NAMES` 里那几个（`delete_file`、`viking_write`、`todo_write`、`task`）不给子。
+
+**上下文压缩**是独立的一次 LLM 调用，不打断当前对话：超 `CONTEXT_MAX_CHARS` 的 85% 就把超出的历史段压成一件摘要行，
+保留最近 `RECENT_ROUNDS_KEEP` 轮原文。摘要行跟普通行同表，靠 `is_summary` 区分——所以「重新生成某一轮」时
+作废普通行不会伤到回退点之前的摘要。
+
+长期记忆分两套，别混：`retrieve_memory` 走 Chroma 语义检索（用户说「记住」时存的知识），
+`viking_*` 是一套**本地资料库**（把一堆文档拆成目录卡 + 文件卡存进向量库，供模型自己翻）。
+
+## 资料库（Viking）
+
+另一套「让模型自己翻文档」的能力，和上面的长期记忆不是一回事：
+
+- **长期记忆**（`retrieve_memory`）存的是聊天里值得记住的**句子**，语义检索几段拿回来；
+- **资料库**（`viking_*`）存的是一整个文档**树**——每个目录自动生成一段导览、每个文件生成一段摘要，
+  先靠这些卡片判断「该看哪儿」，再进去读正文。
+
+| 工具 | 作用 |
+|---|---|
+| `viking_ls` | 翻目录，可按名字筛，子目录后面带一句话提示 |
+| `viking_read` | 读某个文件的正文；指向目录时回它的导览 |
+| `viking_search` | 按意思搜，可限定在某个目录下 |
+| `viking_grep` | 按原文找，回「路径:行号: 内容」 |
+| `viking_write` | 写入并立刻重算这个文件与上两层目录的卡片（**只给主对话**） |
+
+写入的三条护栏：只写 `.md`、路径不能出资料库、单次超十万字直接拒绝（不是截断）。
+`viking_write` 进 `_PARENT_ONLY_TOOL_NAMES` 和心跳的 `EXCLUDED_TOOLS`——子 agent 与定时任务都拿不到。
+理由很实在：它真会改库，一次写入要顺带重算三张卡（十几秒），而子 agent 只看到单轮、没人当场核对。
+
+## 心跳（主动发言）
+
+一个 `asyncio.Task` 挂在 uvicorn 的 lifespan 里，不开线程、不开新进程——要复用的东西
+（MCP 的 stdio 流、MySQL 连接池、Chroma、编译好的图）全绑在那一个事件循环上，换个线程
+首次触碰就会 `got Future attached to a different loop`，而且启动时不报、半夜才炸。
+
+一轮心跳的样子：
+
+1. **判断层**读 `scheduler.md`，输出「今天没事」或一句要干什么；
+2. **执行层**（受限工具表，不给 `delete_file` / `task` / `viking_write`）干活，真的干到了就往 `heartbeat_outbox` 写一条**意图**；
+3. **worker** 取走意图，重新调一次主图——那句真正发出去的话是主对话带着人格和历史生成的，
+   不是执行层自己憋出来的；
+4. QQ 插件轮询 `/internal/outbox` 拉走并发送，回执 `/internal/outbox/ack`。这些内部接口用 `HEARTBEAT_TOKEN` 鉴权。
+
+工具里**只入队、不生成**。在 ToolNode 里 `await` 一整轮主图会把工具调用阻塞到分钟级
+（主图自己还能跑满 10 轮工具），而且主图节点靠 `configurable.emit/result` 干活，嵌进去必须伪造信箱。
+深夜（`HEARTBEAT_QUIET_HOURS`）是**推迟**不是丢弃——消息留在队里，早上自然取走。
+
+设计取舍与踩过的坑完整写在 `HEARTBEAT_PLAN.md`。
+
+## 评测（eval/）
+
+能力变化都有数字支撑，不是凭感觉调。几组真实跑出来的结果：
+
+**反 AI 腔**（promptfoo，18 个场景 × 2 遍 = 34 条用例）。判据是一份具体的鱼八股清单：
+对仗句「不是 A，是 B」、总结式收尾、「希望这有帮助」这类。加 8 条约束后从 **82.4% → 97.1%**。
+剩下 7 条失败里 6 条是同一类对仗句——改提示词比改代码有用，这是第一次真正意义上的基线。
+
+**RAG 消融**（RAGAS，24 道全量题，逐题逐指标判分）。四指标＝忠实度 F / 答案相关性 AR / 上下文精度 CP / 上下文召回 CR：
+
+| 组 | F | AR | CP | CR |
+|---|---|---|---|---|
+| 无检索（整份文件全文喂） | 0.81 | 0.77 | 0.77 | 0.99 |
+| 纯稠密检索 | **0.86** | 0.76 | **0.79** | **0.91** |
+| 稠密 + BM25 混合 | 0.85 | **0.77** | 0.68 | 0.86 |
+
+结论写得很直白：**这一轮混合检索是退步的**。上下文精度掉了 0.10，逐题胜负 11 赢 / 13 输。
+「无检索」那列口径不同（它喂的是整份文件、中位数 1.6 万字），只能说明「有检索比没检索强多少」，
+不能拿去比检索质量。
+
+两套检索因此分工明确、各按各的实测结论走：`retrieve_memory`（聊天记忆）用**纯稠密**，
+因为它是短句、口语、意思比字面重要；`viking_search`（文档资料库）用**稠密 + BM25 + 重排**，
+因为文档里专有词、工具名、日期这类字面命中很关键，语义模型经常反而抓不住。
+
+另有一组更狠的：`eval/research50/` 测的不是检索准不准，而是**这个 agent 能不能自己把一件
+要想几分钟的活儿干完**。被测对象是生产那份图，一个字没改（连 `todo_write` 和子 agent 都开着，
+`MAX_TOOL_ROUNDS=10`）；只通过环境变量换掉它的眼睛和手（单独的中转站、单独的资料库副本、
+单独的向量集合与数据库），生产数据一行不碰。判分三个维度：关键点覆盖率 ≥90%、
+引用的文档真实存在 ≥95%、两者都达标才算完成（目标 70%）。`judge` 与被测模型是同一个，
+README 里明写了「自己判自己，分数天然偏高」——当成对比基线看，别当真值。
+
+五组对比（有无 RAG × 全文喂 / 检索喂）见 `eval/RAGAS_5GROUPS.md`。跑法见 `eval/RAGAS_README.md`
+与 `eval/research50/README.md`——脚本需要各自的 API Key，仓库里只留占位。
+
+## 技术栈
+
+**后端** FastAPI · uvicorn · LangGraph · langchain-openai · SQLAlchemy + MySQL · ChromaDB · sentence-transformers（bge 系列）· scikit-learn（BM25）
+**前端** 纯 HTML/CSS/JS，无框架、无构建
+**工具协议** MCP（stdio 子进程）· AstrBot（QQ 通道）
+
+## 几个真正难的地方
+
+写在这个仓库里的坑，都是被实测数字打回来才改对的：
+
+| 坑 | 教训 |
+|---|---|
+| 虚拟列表滚动抓取 | 聊天/信息流页面只渲染视口附近那一窗，直接读 DOM 实测只拿到 **5.5%**；按已渲染条目底部自适应推进，把 60 批跑不完的页面变成 7 批 31 秒 |
+| 进度该按什么判 | 「有没有长进」必须按**绝对量**判，不能按百分比——到 40 万字时一批几千字只占 0.8%，百分比会把正常滚动一路判成停滞 |
+| 子进程输出死锁 | agent-browser 是「CLI + 常驻 daemon」，daemon 继承并持有管道写端，`subprocess.run` 等 EOF 永远等不到；连 `timeout=` 都救不了，因为 Windows 的超时清理路径自己会去排空管道。改用临时文件接输出 |
+| 子图为什么要 pop result | 父的结果信箱被带进子图，`done` 事件会带上**子会话**的 `row_id`，前端据此锚行就会直接错位 |
+| 工具名重复静默失效 | ToolNode 按名索引，重名时后者**静默顶掉**前者——模型调 A 跑的是 B。启动期做了一次强制重名检查，重名直接抛 |
+| 无引用 `interrupt()` 的下场 | `delete_file` 内部 `interrupt()` 需要 checkpointer + 前端确认。无人值守场景（心跳）带 checkpointer 会永久挂起、不带直接抛错——所以它不进心跳的工具表 |
+
+## 附：实现细节
+
+下面两节是实现层面的细节与踩过的坑，是前面「难点」一节的展开。
+
+### 文件工具（MCP 子进程）
 
 两个独立子进程 MCP 服务器，各自**单独一个 `MultiServerMCPClient`**（不能合并：`get_tools()` 内部
 `asyncio.gather` 没有 `return_exceptions`，一个起不来会把另一个的工具一起丢掉）：
@@ -205,7 +333,7 @@ realpath 后必须落在 `WRITE_OUTPUT_DIR` 内、后缀在 `WRITE_ALLOWED_SUFFI
 （最后一条与 Go 侧校验对齐，否则会被子进程拒绝、模型只看到一句英文错误）。
 单次写入超 `WRITE_MAX_CHARS` **拒绝而非截断**（截断会静默写出半份文件）。
 
-## 网页渲染抓取（进程内工具，不是 MCP）
+### 网页渲染抓取（进程内工具，不是 MCP）
 
 `backend/web_tools.py` 提供 `fetch_rendered_preview` / `fetch_rendered_full`：用无头 Chromium
 （外部 CLI `agent-browser`）真正执行页面 JS、等渲染完成后取回正文。专治一类页面——**HTTP 返回 200，
@@ -281,3 +409,20 @@ DeepSeek 分享页的接口还有个细节：分享不存在时它会明确回 `
 
 可选增量能力——没装 `agent-browser` 只记警告、不阻止启动，设 `WEB_FETCH_ENABLED=0` 可关。
 配置项见 `.env.example` 的「网页渲染抓取」段。
+
+
+
+## 授权
+
+个人项目，未附开源许可。代码可供阅读参考。
+
+## 致谢
+
+这个项目里到处是别人写的东西的价值：MCP 协议与[官方参考服务器](https://github.com/modelcontextprotocol/servers)、
+[markdown-writer-mcp](https://github.com/robertbagge/markdown-writer-mcp)、
+[open-webSearch](https://github.com/Aas-ee/open-webSearch)、
+[AstrBot](https://github.com/AstrBotDevs/AstrBot) 与 NapCat 提供的 QQ 接入、
+[LangGraph](https://github.com/langchain-ai/langgraph) 与 LangChain 的整套图/工具抽象、
+[Chroma](https://github.com/chroma-core/chroma)、bge 系列嵌入与重排模型、
+以及 [agent-browser](https://github.com/vercel-labs/agent-browser) 提供的无头浏览器 CLI。
+
