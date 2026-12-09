@@ -16,13 +16,16 @@
        chunk_documents() 返回 Document 对象列表（page_content + dict metadata）。
     3. 模型加载的 print() 改用 logging；单例 get_chunker() 加线程锁防并发重复加载；
        可调参数从 backend.config 读取。
+    4. 分句只认中文终止符与成句的 ASCII ! ?（ASCII 句点不切）；断点收块要求当前块
+       已攒够 min_chunk_tokens，否则继续攒——这是碎片块的直接来源。
+    5. 每块附带原文行号 line_start / line_end（1 基），供检索结果归因。
 """
 
 import logging
 import re
 from datetime import datetime
 from threading import Lock
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 # 先导入 backend.config：它负责加载 .env 并设置 HF_HUB_OFFLINE=1（离线模式）。
 # 必须早于 torch / sentence_transformers / huggingface_hub 导入——huggingface_hub
@@ -42,6 +45,21 @@ from sklearn.metrics.pairwise import cosine_similarity
 
 logger = logging.getLogger(__name__)
 
+# 断点收块的最小块长（估 token）：当前块攒够这么多才允许在语义断点收块。
+# 低于它的断点一律忽略，继续往后攒——碎片的直接来源就是「一命中断点就收」。
+MIN_CHUNK_TOKENS = 100
+
+# 分句：中文终止符照切；ASCII 的 ! ? 只在后面紧跟空白/结尾/非字母数字时才算句末。
+# ASCII 句点**一律不切**：全库以 ASCII 句点结尾的片段里 52% 是列表序号（`2.`）、
+# 35% 是文件名/扩展名（`skill.` `md`）、12% 是小数（`1.5`），真英文句只有 1 处。
+_SENTENCE_SPLIT = re.compile(
+    r"(?<=[。！？])|(?<=[!?])(?=\s|$|[^a-zA-Z0-9])"
+)
+
+# 「这句里有没有文字」的判据：\w 在 Unicode 模式下覆盖中文字、字母与数字，
+# 而 `！` `？` `，` 这类标点都不算——用来识别只剩标点的碎片句。
+_WORD_RE = re.compile(r"\w")
+
 
 class SemanticChunker:
     """语义分块器。
@@ -49,7 +67,7 @@ class SemanticChunker:
     核心原理：
         1. 将文本按句子分割
         2. 计算相邻句子的语义相似度
-        3. 在相似度低于阈值的位置切分（语义断点）
+        3. 在相似度最低的若干百分位处切分（语义断点）
         4. 施加最大块大小限制 + 块重叠，避免上下文溢出和边界截断
     """
 
@@ -60,6 +78,7 @@ class SemanticChunker:
         chunk_overlap_tokens: int = CHUNK_OVERLAP_TOKENS,
         similarity_percentile: int = None,
         device: Optional[str] = None,
+        min_chunk_tokens: int = MIN_CHUNK_TOKENS,
     ):
         """初始化分块器。
 
@@ -67,8 +86,10 @@ class SemanticChunker:
             model_name: 嵌入模型名称，默认 BAAI/bge-small-zh-v1.5（免费、中文优化）
             max_chunk_tokens: 单块最大 token 数（估算），默认 2500
             chunk_overlap_tokens: 块间重叠 token 数，默认 200（10% 重叠）
-            similarity_percentile: 语义断点百分位阈值，默认 85
+            similarity_percentile: 语义断点百分位阈值，默认 85。
+                含义是“保留相似度最高的 85% 边界”，只在最低的 15% 处切分。
             device: 运行设备，None 则自动检测（cuda/cpu）
+            min_chunk_tokens: 断点收块的最小块长，默认 100。未攒够时忽略断点继续攒。
         """
         if similarity_percentile is None:
             similarity_percentile = get_chunker_similarity_percentile()
@@ -76,6 +97,7 @@ class SemanticChunker:
         self.max_chunk_tokens = max_chunk_tokens
         self.chunk_overlap_tokens = chunk_overlap_tokens
         self.similarity_percentile = similarity_percentile
+        self.min_chunk_tokens = min_chunk_tokens
 
         # 自动检测设备
         if device is None:
@@ -92,12 +114,33 @@ class SemanticChunker:
         # 中文字符占比高，系数 1.3
         return int(len(text) * 1.3)
 
-    def _split_sentences(self, text: str) -> List[str]:
-        """分割中文句子。"""
-        # 在中文/英文句号、问号、感叹号后分割
-        sentences = re.split(r"(?<=[。！？.!?])", text)
-        # 过滤空行
-        sentences = [s.strip() for s in sentences if s.strip()]
+    def _split_sentences(self, text: str) -> List[tuple]:
+        """按句末标点切句，返回 [(句子, 起始偏移, 结束偏移), …]。
+
+        偏移是句子在原文中的字符区间（去掉了首尾空白，落在句子的第一个/最后一个
+        有效字符上）。re.split 各片拼接后与原文逐字节相等，所以偏移就是长度累加，
+        不需要 find——重叠句也因此天然取到它在原文里的首次出现位置。
+        """
+        sentences = []
+        pos = 0
+        for piece in _SENTENCE_SPLIT.split(text):
+            raw_start, raw_end = pos, pos + len(piece)
+            pos = raw_end
+            body = piece.strip()
+            if not body:
+                continue
+            # 去掉首尾空白后重新算区间，避免 line_start 指到前一句末尾的空行上。
+            lead = len(piece) - len(piece.lstrip())
+            start = raw_start + lead
+            end = start + len(body)
+            # 连着两个终止符（`！！` / `？！`）会让第二片只剩一个标点。它不含任何文字，
+            # 单独成句既污染相邻句相似度，又会被当成一个「重复句」。并回上一句。
+            if not _WORD_RE.search(body):
+                if sentences:
+                    prev_body, prev_start, _ = sentences[-1]
+                    sentences[-1] = (prev_body + body, prev_start, end)
+                continue
+            sentences.append((body, start, end))
         return sentences
 
     def _compute_similarities(self, sentences: List[str]) -> List[float]:
@@ -123,49 +166,72 @@ class SemanticChunker:
         """找出语义断点索引。"""
         if not similarities:
             return []
-        threshold = np.percentile(similarities, self.similarity_percentile)
+        # similarity_percentile=85 表示“保留相似度最高的 85% 边界”，
+        # 只在最低的 15% 处切；因此阈值取 (100 - 85) 分位。
+        threshold = np.percentile(similarities, 100 - self.similarity_percentile)
         return [i for i, sim in enumerate(similarities) if sim < threshold]
 
-    def _split_by_breaks(self, sentences: List[str], break_indices: List[int]) -> List[str]:
-        """按断点分块，带大小限制和重叠。"""
-        chunks = []
-        current_sentences = []
+    def _pack_groups(self, sent_tokens: List[int], break_indices: List[int]) -> List[List[int]]:
+        """把句子下标打包成块下标组，带最小块长、超限硬切与重叠。
+
+        - 断点只在当前块已攒够 min_chunk_tokens 时才生效（否则碎片满天飞）；
+        - 单块超 max_chunk_tokens 时无条件硬切，尾部按 overlap 预算带到下一块；
+        - 断点收块是清空、不带重叠，所以只有硬切边界会产生重复句；
+        - 末块不足 min_chunk_tokens 时并入前一块（前提是合并后不超上限）。
+        """
+        breaks = set(break_indices)
+        groups: List[List[int]] = []
+        current: List[int] = []
         current_tokens = 0
 
-        for i, sentence in enumerate(sentences):
-            sent_tokens = self._count_tokens(sentence)
+        for i, tok in enumerate(sent_tokens):
+            # 超限：先收块，再按 overlap 预算把尾部句子带到下一块
+            if current_tokens + tok > self.max_chunk_tokens and current:
+                groups.append(current)
 
-            # 如果当前块会超限，先保存
-            if current_tokens + sent_tokens > self.max_chunk_tokens and current_sentences:
-                chunks.append(" ".join(current_sentences))
-
-                # 计算重叠部分
-                overlap_sentences = []
+                overlap: List[int] = []
                 overlap_tokens = 0
-                for s in reversed(current_sentences):
-                    s_tokens = self._count_tokens(s)
-                    if overlap_tokens + s_tokens <= self.chunk_overlap_tokens:
-                        overlap_sentences.insert(0, s)
-                        overlap_tokens += s_tokens
+                for j in reversed(current):
+                    if overlap_tokens + sent_tokens[j] <= self.chunk_overlap_tokens:
+                        overlap.insert(0, j)
+                        overlap_tokens += sent_tokens[j]
                     else:
                         break
 
-                current_sentences = overlap_sentences
+                current = overlap
                 current_tokens = overlap_tokens
 
-            current_sentences.append(sentence)
-            current_tokens += sent_tokens
+            current.append(i)
+            current_tokens += tok
 
-            # 遇到断点则保存
-            if i in break_indices and current_sentences:
-                chunks.append(" ".join(current_sentences))
-                current_sentences = []
+            # 命中语义断点且已够长则收块（断点收块不带重叠）
+            if i in breaks and current_tokens >= self.min_chunk_tokens:
+                groups.append(current)
+                current = []
                 current_tokens = 0
 
-        if current_sentences:
-            chunks.append(" ".join(current_sentences))
+        if current:
+            if groups and current_tokens < self.min_chunk_tokens:
+                # 末块过小 → 并入前一块。但要先扣掉「硬切时已带过去的重叠句」：
+                # current 若是硬切后只剩重叠尾巴，整块并回去会让那些句子在同一块里出现两次。
+                prev = groups[-1]
+                prev_set = set(prev)
+                extra = [j for j in current if j not in prev_set]
+                if not extra:
+                    # 整块都是已带过的重叠句：并回去等于重复，直接丢（内容不丢，在 prev 里）。
+                    return groups
+                if (
+                    sum(sent_tokens[j] for j in prev) + sum(sent_tokens[j] for j in extra)
+                    <= self.max_chunk_tokens
+                ):
+                    groups[-1] = prev + extra
+                else:
+                    # 合起来超上限：去掉重叠句，只把新句子单独成块（宁可有个小块，也不能丢正文）。
+                    groups.append(extra)
+                return groups
+            groups.append(current)
 
-        return chunks
+        return groups
 
     # ── 改造 1：元数据用字典而非字符串拼接 ────────────────────────────
     def _add_metadata(self, source: str, topic: str) -> dict:
@@ -175,6 +241,47 @@ class SemanticChunker:
             "topic": topic,
             "created_at": datetime.now().isoformat(),
         }
+
+    def chunk_with_spans(self, text: str) -> List[Dict]:
+        """分块并附带原文行号，返回 [{"text", "line_start", "line_end"}, …]。
+
+        line_start / line_end 为 1 基行号，取自该块首句/末句在原文的字符偏移。
+        重叠句在原文位置唯一，所以上下块的区间可能交叠（这是重叠的语义，不是 bug）。
+        """
+        if not text or not text.strip():
+            return []
+
+        sentences = self._split_sentences(text)
+
+        if len(sentences) <= 1:
+            return [
+                {
+                    "text": text,
+                    "line_start": 1,
+                    "line_end": max(1, text.count("\n") + 1),
+                }
+            ]
+
+        bodies = [s[0] for s in sentences]
+        similarities = self._compute_similarities(bodies)
+        break_indices = self._find_break_indices(similarities)
+        sent_tokens = [self._count_tokens(s) for s in bodies]
+        groups = self._pack_groups(sent_tokens, break_indices)
+
+        chunks = []
+        for group in groups:
+            body = " ".join(bodies[i] for i in group)
+            start_off = sentences[group[0]][1]
+            end_off = sentences[group[-1]][2]
+            # 行号取首句第一个字符 / 末句最后一个字符所在行（end_off 是开区间）。
+            chunks.append(
+                {
+                    "text": body,
+                    "line_start": text.count("\n", 0, start_off) + 1,
+                    "line_end": text.count("\n", 0, end_off - 1) + 1,
+                }
+            )
+        return chunks
 
     def chunk(
         self,
@@ -192,17 +299,7 @@ class SemanticChunker:
         Returns:
             分块后的纯正文文本列表
         """
-        if not text or not text.strip():
-            return []
-
-        sentences = self._split_sentences(text)
-
-        if len(sentences) <= 1:
-            return [text]
-
-        similarities = self._compute_similarities(sentences)
-        break_indices = self._find_break_indices(similarities)
-        return self._split_by_breaks(sentences, break_indices)
+        return [c["text"] for c in self.chunk_with_spans(text)]
 
     # ── 改造 2：新增返回 Document 列表的方法 ───────────────────────────
     def chunk_documents(
@@ -213,7 +310,8 @@ class SemanticChunker:
     ) -> List[Document]:
         """分块并包装为 Document 对象列表（page_content + 字典 metadata）。
 
-        每块的 metadata = {source, topic, created_at, chunk_index, chunk_total}。
+        每块的 metadata = {source, topic, created_at, chunk_index, chunk_total,
+        line_start, line_end}。
 
         Args:
             text: 输入文本
@@ -223,14 +321,20 @@ class SemanticChunker:
         Returns:
             LangChain Document 列表，供 Chroma 入库。
         """
-        chunks = self.chunk(text, source, topic)
+        chunks = self.chunk_with_spans(text)
         base = self._add_metadata(source, topic)
         return [
             Document(
-                page_content=chunk,
-                metadata={**base, "chunk_index": i, "chunk_total": len(chunks)},
+                page_content=c["text"],
+                metadata={
+                    **base,
+                    "chunk_index": i,
+                    "chunk_total": len(chunks),
+                    "line_start": c["line_start"],
+                    "line_end": c["line_end"],
+                },
             )
-            for i, chunk in enumerate(chunks)
+            for i, c in enumerate(chunks)
         ]
 
     def chunk_batch(

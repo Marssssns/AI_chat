@@ -1,6 +1,6 @@
 """向量嵌入器：为 Chroma 提供存储/检索共用的嵌入函数。
 
-使用 BAAI/bge-large-zh-v1.5（默认）通过 sentence-transformers 本地编码，
+使用 BAAI/bge-m3（默认）通过 sentence-transformers 本地编码，
 实现 Chroma 需要的嵌入函数接口并做向量归一化，使余弦相似度
 （1 - distance）在 hnsw:space=cosine 下语义一致。
 
@@ -86,10 +86,10 @@ class LocalEmbedder(EmbeddingFunction):
         param: 无
         做什么的: 返回嵌入函数的标识名称，供 Chroma 持久化校验使用
         大致流程与解释: 直接返回固定字符串，标识本地的 BGE 模型
-        return: 字符串 "local_bge_large_zh_v1_5"
+        return: 字符串 "local_bge_m3"
         """
         # 返回固定的名称，用于 Chroma 识别这个嵌入函数
-        return "local_bge_large_zh_v1_5"
+        return "local_bge_m3"
 
     def __call__(self, input: Documents) -> Embeddings:
         """

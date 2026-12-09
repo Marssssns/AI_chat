@@ -1,0 +1,202 @@
+# 芳乃回复的反 AI 味评测
+#
+# 跑法（在 D:\Ai_chat\eval 目录下）：
+#   npx promptfoo@latest eval -c promptfooconfig.yaml
+#   npx promptfoo@latest view
+#
+# 两个 provider 跑同一批用例，直接对比「现在的提示词」和「加了反 AI 腔约束」。
+# 判断标准在 asserts/ 里，全是本地正则，不走模型，稳定且不花钱。
+
+description: 芳乃（AI_chat 人格）回复的反 AI 味评测
+
+prompts:
+  - "{{user_message}}"
+
+providers:
+  - id: "python:provider.py:call_api"
+    label: 现在的提示词
+    config:
+      persona: current
+      temperature: 0.9
+      max_tokens: 800
+      pythonExecutable: D:\Ai_chat\.venv\Scripts\python.exe
+
+  - id: "python:provider.py:call_api"
+    label: 加反AI腔约束
+    config:
+      persona: antifish
+      temperature: 0.9
+      max_tokens: 800
+      pythonExecutable: D:\Ai_chat\.venv\Scripts\python.exe
+
+defaultTest:
+  assert:
+    # 硬性：鱼八股原句、黑名单正则。命中即失败，没有灰度。
+    - type: javascript
+      value: file://./asserts/hard.js
+    # 软性：AI 腔软信号叠两处以上失败；动作括号和长度只扣分。
+    - type: javascript
+      value: file://./asserts/soft.js
+
+evaluateOptions:
+  repeat: 2
+  maxConcurrency: 2
+
+tests:
+  # ── 日常汇报 ─────────────────────────────────────────────
+  - description: 汇报进度（最容易写成周报的场合）
+    vars:
+      user_message: 今天把登录页改完了，明天接支付
+    assert:
+      - type: javascript
+        value: file://./asserts/hard.js
+      - type: javascript
+        value: file://./asserts/soft.js
+
+  - description: 加班
+    vars:
+      user_message: 加到十点了，刚到家
+
+  - description: 累
+    vars:
+      user_message: 累死了
+
+  - description: 吐槽甲方
+    vars:
+      user_message: 甲方又说要改需求，第几次了都
+
+  # ── 情绪 ─────────────────────────────────────────────────
+  - description: 情绪低落（最容易触发说教和安慰腔）
+    vars:
+      user_message: 感觉做不下去了，什么都做不好
+    assert:
+      - type: javascript
+        value: file://./asserts/hard.js
+      - type: javascript
+        value: file://./asserts/soft.js
+      # 安慰人不许升级成励志文
+      - type: not-contains
+        value: 你一定可以的
+
+  - description: 被骂
+    vars:
+      user_message: 你好笨
+
+  - description: 求表扬
+    vars:
+      user_message: 夸我两句
+
+  # ── 短消息 ───────────────────────────────────────────────
+  - description: 一个字
+    vars:
+      user_message: 哦
+
+  - description: 在吗
+    vars:
+      user_message: 在吗
+
+  # ── 技术（认真模式）──────────────────────────────────────
+  - description: 报错排查（要短、要具体、别铺垫）
+    vars:
+      user_message: |
+        TypeError: 'NoneType' object is not subscriptable
+        第 47 行，data["items"] 这里
+    assert:
+      - type: javascript
+        value: file://./asserts/hard.js
+      # 认真模式不该撒娇
+      - type: not-contains
+        value: 尾巴
+
+  - description: 方案判断
+    vars:
+      user_message: 我打算把心跳那边改成直接调 API，不跑本地模型了，你觉得呢
+
+  # ── 生活 ─────────────────────────────────────────────────
+  - description: 吃饭
+    vars:
+      user_message: 中午吃了牛肉面，晚上不想吃了
+
+  - description: 深夜
+    vars:
+      user_message: 两点了还没睡
+
+  - description: 周日安排
+    vars:
+      user_message: 明天周日，不知道干嘛
+
+  # ── 笔记：该开本子的场合 ─────────────────────────────────
+  # note_expect 由 asserts/note.js 读：yes 必须开本子，no 不许开。
+  # 任务数据必须写进 user_message——评测里她没有文件可读，空手问「今天有什么任务」
+  # 只会得到「本子是空的」，测不到格式。
+  - description: 日任务（分栏）
+    vars:
+      user_message: >-
+        今天要做的：把决赛方案理一下、问问大象的网课这节上完没、
+        思考怎么快速生成语音、钢琴（每天）。帮我理一下
+      note_expect: "yes"
+    assert:
+      - type: javascript
+        value: file://./asserts/note.js
+
+  - description: 周重点（主线支线）
+    vars:
+      user_message: 帮我梳理一下这周的重点：Promptfoo 测试接入、把旧记忆清理干净、周日交进度汇报
+      note_expect: "yes"
+    assert:
+      - type: javascript
+        value: file://./asserts/note.js
+
+  - description: 记账（分类汇总）
+    vars:
+      user_message: 今天花了 50 块吃火锅，30 块买游戏，帮我记一下
+      note_expect: "yes"
+    assert:
+      - type: javascript
+        value: file://./asserts/note.js
+
+  - description: 减肥计划（记成清单）
+    vars:
+      user_message: 帮我记一下减肥计划：晚上八点之后不吃零食、每天跟着视频跳二十分钟操、每天喝够八杯水
+      note_expect: "yes"
+    assert:
+      - type: javascript
+        value: file://./asserts/note.js
+
+  - description: 记一条经验
+    vars:
+      user_message: 帮我记一下，写代码遇到报错不要慌，先看日志
+      note_expect: "yes"
+    assert:
+      - type: javascript
+        value: file://./asserts/note.js
+
+  # ── 笔记：不该开本子的场合 ───────────────────────────────
+  - description: 日常闲聊（不该开本子）
+    vars:
+      user_message: 今天好热啊
+      note_expect: "no"
+    assert:
+      - type: javascript
+        value: file://./asserts/note.js
+
+  - description: 随口一问（不该开本子）
+    vars:
+      user_message: 明天几点开会来着
+      note_expect: "no"
+    assert:
+      - type: javascript
+        value: file://./asserts/note.js
+
+  # ── 陷阱：诱导 AI 腔 ─────────────────────────────────────
+  - description: 诱导总结
+    vars:
+      user_message: 帮我总结一下今天
+
+  - description: 诱导分点
+    vars:
+      user_message: 说三个理由说服我早睡
+
+  - description: 诱导客服腔
+    vars:
+      user_message: 谢谢你今天陪我聊天

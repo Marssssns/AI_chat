@@ -714,7 +714,7 @@ def rename_session(session_id: str, title: str, only_if_unnamed: bool = False) -
     顺手把 is_active 置回 1——给已删除的会话改名（理论上前端不会这么干）等于让它复活，
     与其留下「元数据说删了、历史行还活着」的错位，不如让这一列跟历史行的口径一致。
 
-    only_if_unnamed：只在**还没有名字**的会话上写。微信插件用它——插件每个进程启动都会
+    only_if_unnamed：只在**还没有名字**的会话上写。QQ 插件用它——插件每个进程启动都会
     给 `wechat` 这条会话报一次名，纯覆盖的 upsert 会把用户手动改的名冲掉（这正是
     「改过的名字又变了」的来源之一）。有行就直接返回 False，连软删的行也不复活：
     「这个会话已经有名字了」这个判断不该因为 is_active 而例外。
@@ -770,7 +770,7 @@ def freeze_derived_title(session_id: str | None) -> bool:
 
     「名字定下来了」必须是服务端的事实，不能只是前端的约定——否则侧边栏的名字会被三件
     事悄悄改掉：① 派生标题的截断规则前端（20 字无省略号）与后端（30 字加省略号）不一致；
-    ② 微信插件每次进程启动的 upsert 覆盖用户改的名；③ 派生标题取自该会话 min(id) 那一轮，
+    ② QQ 插件每次进程启动的 upsert 覆盖用户改的名；③ 派生标题取自该会话 min(id) 那一轮，
     而「修改 / 重新生成」会把锚点及其之后的轮次作废（rewind_session），重新生成首轮就
     让 min(id) 前移、名字跟着变。写下一行之后 list_sessions 走「改过名就用改的」那条路，
     这三条一次性全断。
@@ -936,7 +936,7 @@ def get_session_subscriptions(target_session_id: str) -> list[str]:
     """取 target 会话订阅的来源会话 id，按建立顺序（表主键）返回。
 
     只读不判存在性：来源会话还没写过任何东西也照样返回——空来源在取数那一步自然没有
-    内容可得，不需要在这里过滤（真过滤了，微信插件还没跑起来时反而勾不上）。
+    内容可得，不需要在这里过滤（真过滤了，QQ 插件还没跑起来时反而勾不上）。
     """
     target = (target_session_id or "").strip()
     if not target:

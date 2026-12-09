@@ -77,6 +77,7 @@ from langgraph.graph import END, StateGraph
 from langgraph.prebuilt import ToolNode, ToolRuntime
 
 from backend.agent_tools import todo_write
+from backend.heartbeat.scheduler_tool import scheduler_tool
 
 from backend.config import (
     API_KEY,
@@ -111,11 +112,14 @@ from backend.config import (
     MODEL_REASONING_EFFORT,
     MODEL_THINKING,
     PERSONA_PROMPT,
+    QQ_GROUP_SCENE_PROMPT,
+    QQ_GROUP_SESSION_ID,
     RAG_ENABLED,
     RECENT_ROUNDS_KEEP,
     REQUEST_TIMEOUT,
     SUB_AGENT_ENABLED,
     TODO_WRITE_ENABLED,
+    VIKING_AUTORECALL_ENABLED,
     WRITE_OUTPUT_DIR,
     WRITE_TRACE_CONTENT_CAP,
 )
@@ -127,6 +131,7 @@ from backend.database import (
     store_conversation,
 )
 from backend.llm_patch import apply_patches
+from backend.llm_gate import llm_slot
 from backend.rag.file_tools import (
     _canonical_path,  # 与 file_tools 索引/回读共用同一套路径规范化，避免两边算出不同键
     WRITE_FILE_TOOL_NAME,
@@ -148,6 +153,7 @@ from backend.rag.file_tools import (
 )
 from backend.rag.tools import retrieve_memory
 from backend.session_tools import list_conversations, recall_gist, recall_recent
+from backend.viking.tools import VIKING_TOOLS
 from backend.web_tools import fetch_rendered_full, fetch_rendered_preview
 
 logger = logging.getLogger(__name__)
@@ -161,11 +167,14 @@ apply_patches()
 #     还会再弹一次审批。
 #   - 跨会话回忆三件套：子 agent 的产出有 1500 字上限，让它吞下 20 轮原文只会把预算撑爆，
 #     而它又写不进结论里——回忆是父 agent 的活。
+#   - scheduler：定时任务写进 scheduler.md 后由心跳跨轮执行，属于长期安排；任务名、
+#     时间点写歪了没人当场发现，不该交给只看得到单轮的子 agent。
 _PARENT_ONLY_TOOL_NAMES = frozenset({
     DELETE_FILE_TOOL_NAME,
     "list_conversations",
     "recall_recent",
     "recall_gist",
+    "scheduler",
 })
 
 # 跨轮回带时允许「按地址重新读盘」的纯文本后缀。非此列的（docx/pdf/xlsx 等）直接走
@@ -300,25 +309,25 @@ SUB_ANSWER_NOTE = (
 
 
 # ── 渠道 ────────────────────────────────────────────────────────────
-# 同一个工作流服务两条前端：网页（前端页面）与微信（AstrBot 插件）。
+# 同一个工作流服务两条前端：网页（前端页面）与手机 QQ（AstrBot 插件）。
 # 渠道由端点在 config.configurable["channel"] 注入，与 emit / result / thread_id 同一条路
 # ——都是每请求的元数据，不进 state（state 要可序列化，且节点间不需要共享它）。
 CHANNEL_WEB = "web"
-CHANNEL_WECHAT = "wechat"
-# 心跳的投递 worker 复用主图替主人主动发消息时走这条。它和微信是同一套输出约束
+CHANNEL_QQ = "qq"
+# 心跳的投递 worker 复用主图替主人主动发消息时走这条。它和 QQ 是同一套输出约束
 # （纯文本、短句、不要 Markdown），但 persona 那边要能分辨“这是我自己醒过来说话，
 # 不是在回主人刚发的消息”——两者混在一起会让语气跑偏。
 CHANNEL_HEARTBEAT = "heartbeat"
 
-# 微信渠道的输出约定。与 ANSWER_NOTE 是**替代**关系而不是叠加：微信不渲染 Markdown，
+# QQ 渠道的输出约定。与 ANSWER_NOTE 是**替代**关系而不是叠加：QQ 不渲染 Markdown，
 # 且回复会被插件按空行/句末标点切成短气泡，"面向用户的 Markdown 回答"那套要求在这里
 # 只会产出满屏的井号与星号。
 #
-# 也**不带 _planning_note()**：微信端当前不暴露任何工具调用过程，去教它用 todo_write
+# 也**不带 _planning_note()**：QQ 端当前不暴露任何工具调用过程，去教它用 todo_write
 # 拆解任务，用户只会觉得回复莫名变慢了。
-WECHAT_ANSWER_NOTE = (
+QQ_ANSWER_NOTE = (
     "\n\n【输出约定】先充分深度思考，然后只输出你**要对主人说的话**。"
-    "主人是在手机微信上跟你聊天，你写出来的每个字都会被直接发到他手机上：\n"
+    "主人是在手机 QQ 上跟你聊天，你写出来的每个字都会被直接发到他手机上：\n"
     "- 用纯文本，不要 Markdown——不写 # 标题、不写 ** 加粗、不用 ` 代码块、不画表格。"
     "要分点就用「1. 2. 3.」或「- 」。\n"
     "- 说人话，像面对面聊天那样，不要「首先 / 其次 / 综上所述」这类书面收尾。\n"
@@ -326,9 +335,9 @@ WECHAT_ANSWER_NOTE = (
     "所以段落之间用空行隔开，让切分点落在你希望的地方。\n"
     "- 不要复述你的推理过程，不要罗列你用过的工具名，也不要写「本轮深度思考」"
     "这类小节标题——正文只写回答本身。\n\n"
-    # 微信端目前没有人工审批回环（delete_file 会挂起整轮、在网页端等确认，从微信答不了）。
+    # QQ 端目前没有人工审批回环（delete_file 会挂起整轮、在网页端等确认，从 QQ 答不了）。
     # 这里先在提示词层面拦住，插件侧另有一道「请到网页端确认」的兜底。
-    "【本渠道限制】不要调用 delete_file——微信端没有人工确认的入口，这一轮会卡死。"
+    "【本渠道限制】不要调用 delete_file——QQ 端没有人工确认的入口，这一轮会卡死。"
     "主人要删文件时，让他到网页端跟你说。"
 )
 
@@ -347,7 +356,7 @@ def _get_channel(config: RunnableConfig | None) -> str:
     """从运行配置里取出本轮渠道；认不出时按网页端处理。
 
     网页是功能最全的那条路径（有 Markdown、有过程展示、有审批入口），退到它不会丢能力，
-    只是格式不合适；反过来误判成微信则会平白阉掉 delete_file。
+    只是格式不合适；反过来误判成 QQ 则会平白阉掉 delete_file。
     """
     cfg = (config or {}).get("configurable") or {}
     channel = cfg.get("channel")
@@ -361,18 +370,18 @@ def _channel_block(channel: str) -> str:
     和 persona 同一层，读到的位置最靠前；尾部约定则是「这次输出要守什么格式」。
     两者重复一句渠道说明是有意的——长 system 里关键约束说一遍容易淹掉。
     """
-    if channel not in (CHANNEL_WECHAT, CHANNEL_HEARTBEAT):
+    if channel not in (CHANNEL_QQ, CHANNEL_HEARTBEAT):
         return ""
     if channel == CHANNEL_HEARTBEAT:
         return (
             "【当前渠道】这是你自己醒过来、主动跟主人说话，不是在回他刚发的消息。"
-            "你写出的内容会被切成多条短气泡发到他微信上，所以回复要短、要口语化、"
+            "你写出的内容会被切成多条短气泡发到他 QQ 上，所以回复要短、要口语化、"
             "不要用 Markdown 语法。具体格式见下面的【输出约定】。"
             "另外：这次没有人问你任何事，所以不要以“你刚才说……”“回答你的问题”这类"
             "接话的口吻开头，也不要复述系统给你的任务描述——像平时那样直接开口就行。"
         )
     return (
-        "【当前渠道】你现在是通过**手机微信**跟主人对话，不是网页。"
+        "【当前渠道】你现在是通过**手机 QQ**跟主人对话，不是网页。"
         "你写出的内容会被切成多条短气泡依次发到他手机上，所以回复要短、要口语化、"
         "不要用 Markdown 语法。具体格式见下面的【输出约定】。"
     )
@@ -407,6 +416,24 @@ def _text_of(content) -> str:
 def _str(value) -> str:
     """统一把字段转字符串（additional_kwargs 里的值可能是 None/str 等）。"""
     return value if isinstance(value, str) else ("" if value is None else str(value))
+
+
+def _group_scene_block(session_id) -> str:
+    """群聊场合说明：session_id 以 QQ_GROUP_SESSION_ID 开头时返回，其余返回空串。
+
+    插件给每个群各开一条会话，id 形如 `qq_group_<群号>`；旧配置下也可能就是裸的
+    `qq_group`。所以这里按键前缀判定，而不是精确相等——精确相等会让按群隔离后的
+    群消息全部退回「私聊场合」。
+
+    和 _channel_block 同属「你是谁、在跟谁说话」这一层。放在它**之后**是有意的：
+    渠道块里“跟主人对话”的说法在群里要由这段重新界定——长 system 里后出现的才作数。
+    人格（PERSONA_PROMPT）原样保留；纯文本与短气泡的格式约定仍只由 _channel_block(qq)
+    与 QQ_ANSWER_NOTE 负责，这里不复制。
+    """
+    sid = _str(session_id).strip()
+    if not sid.startswith(QQ_GROUP_SESSION_ID):
+        return ""
+    return QQ_GROUP_SCENE_PROMPT.strip()
 
 
 def _with_answer_note(messages: list, note: str = ANSWER_NOTE) -> list:
@@ -1115,7 +1142,7 @@ def _skill_block() -> str:
 
 
 def _plaintext_source_ids() -> frozenset:
-    """解析 CONTEXT_MERGE_PLAINTEXT_SESSIONS：哪些来源会话在那边只收纯文本（微信）。
+    """解析 CONTEXT_MERGE_PLAINTEXT_SESSIONS：哪些来源会话在那边只收纯文本（QQ）。
 
     只影响 _merge_note 里那句格式说明要不要出现、点谁的名，**不影响取数**。
     """
@@ -1222,7 +1249,7 @@ async def _merge_rows(session_id) -> dict:
                 summaries.append((label, text))
             turns.extend(got)
             # 标签只在**真取到东西**时才记：会话还没写过任何东西（或 id 已失效）时
-            # 一个字符都进不来，却因为表里躺着一行订阅而往 head 里写一段「带 [微信]
+            # 一个字符都进不来，却因为表里躺着一行订阅而往 head 里写一段「带 [QQ]
             # 前缀的话…」——凭空解释一个时间线里根本不存在的标记。
             if text or got:
                 labels.append(label)
@@ -1264,9 +1291,9 @@ def _foreign_summary_block(summaries: list) -> str:
 def _merge_note(labels, plaintext_names=()) -> str:
     """解释时间线里的会话标记；没有外来轮次时返回空串。
 
-    plaintext_names 是**在那边只收纯文本**的来源（微信：_channel_block 会给它加纯文本约束，
+    plaintext_names 是**在那边只收纯文本**的来源（QQ：_channel_block 会给它加纯文本约束，
     回复也会被切成短气泡）。最后那句格式说明只对它们说、且只在这个集合非空时才说：
-    _channel_block 只给微信渠道加纯文本约束，而混排会把大段纯文本样式直接摆到网页端眼前
+    _channel_block 只给 QQ 渠道加纯文本约束，而混排会把大段纯文本样式直接摆到网页端眼前
     ——正是 _strip_leaked_sections / _with_answer_note 那两次踩过的格式反馈环，边界必须
     在这儿划清：那边的限制只属于那边。反过来，来源全是网页会话时这句话整句省略，
     否则等于对着一段普通的 Markdown 材料说「它是纯文本格式的」。
@@ -1288,6 +1315,31 @@ def _merge_note(labels, plaintext_names=()) -> str:
             "的限制，不代表你在当前渠道也要写成那样——你在当前渠道照常用你本来的格式回答。"
         )
     return "\n".join(parts)
+
+
+def _render_cards(hits: list[dict]) -> str:
+    """把检索到的资料卡排成本轮输入前面的一段参考。
+
+    param: hits - viking 检索结果，每项含 uri / kind / title / text
+    做什么的: 拼成一段带来源路径的纯文本
+    大致流程与解释:
+        1. 每条都写明 uri：模型想深挖就照这个路径调 viking_read，不用猜
+        2. 开头明说「未必相关、自己判断」——自动检索一定会翻出些不着边的，
+           不把话说在前面，模型会拿一条无关经验当依据往下推
+        3. 只给摘要不给全文：全文要模型自己决定要不要看，这一层不替它决定
+    return: 可直接拼进 HumanMessage 的文本
+    """
+    lines = [
+        "【资料库 · 自动检索】",
+        "下面几段是从主人自己的资料库里按这句话翻出来的，可能相关也可能不相关，",
+        "用不用、信多少你自己判断。要看全文就用 viking_read 按路径去读。",
+        "",
+    ]
+    for hit in hits:
+        lines.append(f"── {hit['uri']}")
+        lines.append(hit["text"].strip())
+        lines.append("")
+    return "\n".join(lines).rstrip()
 
 
 async def prepare_context(
@@ -1386,11 +1438,14 @@ async def prepare_context(
     else:
         # 渠道说明紧跟在 persona 之后：它和 persona 同属「你是谁、在跟谁说话」
         # 这一层，排在 skill 索引与压缩摘要（都是「本轮状态」）之前。
+        # 群聊场合说明再排在其后：渠道块里“跟主人对话”的说法在群里要由它重新界定。
+        channel = _get_channel(config)
         head = "\n\n".join(
             part
             for part in (
                 PERSONA_PROMPT,
-                _channel_block(_get_channel(config)),
+                _channel_block(channel),
+                _group_scene_block(session_id),
                 _skill_block(),
                 _summary_block(summary_text),
                 _foreign_summary_block(merged["summaries"]),
@@ -1400,6 +1455,29 @@ async def prepare_context(
         )
     if head:
         dialogue.insert(0, SystemMessage(content=head))
+
+    # 资料库自动检索：拿主人这句话去 viking 库里翻最像的几张卡，垫在本轮输入前面。
+    # 默认关（VIKING_AUTORECALL_ENABLED=0）——每轮都翻意味着「在吗」也能翻出三张卡，
+    # 先让人看着日志判断值不值，再决定常开。
+    # 只给主对话做：子 agent 拿到的是父 agent 派的一条任务，心跳那轮是系统给的意图，
+    # 两者都不是「主人在问什么」，检索出来的东西跟它无关。
+    cards_block = ""
+    if (
+        role == "main"
+        and VIKING_AUTORECALL_ENABLED
+        and _get_channel(config) != CHANNEL_HEARTBEAT
+    ):
+        try:
+            # 检索要跑嵌入和重排，纯 CPU 计算，放线程池里跑，别把事件循环卡住。
+            from backend.viking.retrieve import search as viking_search
+
+            hits = await asyncio.to_thread(viking_search, state["user_message"])
+        except Exception:
+            # 检索坏了不能拖累对话：这一轮当没检索到，照常往下走。
+            logger.exception("[资料库] 检索失败，本轮不注入 session=%s", session_id)
+            hits = []
+        if hits:
+            cards_block = _render_cards(hits)
 
     # 当前用户输入单独放在末尾（不重复进入历史块）。
     # 心跳那轮没有用户输入——state 里装的是系统给的意图。原样拼成 HumanMessage 会让模型
@@ -1412,6 +1490,19 @@ async def prepare_context(
                     "【内部提示·后台自检】你刚刚自己醒过来检查了一遍，发现这件事需要处理：\n"
                     f"{state['user_message']}\n"
                     "现在决定怎么跟主人说。没有人正在等你回答。"
+                )
+            )
+        )
+    elif cards_block:
+        # 资料卡和主人这句话放进同一条 HumanMessage：多插一条同角色消息，各家 API 对
+        # 连续同角色消息的合并规则不一致，而分清楚「哪段是资料、哪段是他说的」只要
+        # 一个显眼的分隔就够。
+        dialogue.append(
+            HumanMessage(
+                content=(
+                    f"{cards_block}\n\n"
+                    "【主人本轮说的话】\n"
+                    f"{state['user_message']}"
                 )
             )
         )
@@ -1479,10 +1570,10 @@ def make_nodes(tool_node: ToolNode, llm_with_tools, role: str = "main"):
     # 两串都在装配期算好、每轮只挑一个用，为的是保住「按角色定一次」这个性质——
     # _planning_note() 的结果不该每一轮重新拼一遍。
     if role == "sub":
-        note_default = note_wechat = SUB_ANSWER_NOTE
+        note_default = note_qq = SUB_ANSWER_NOTE
     else:
         note_default = ANSWER_NOTE + _planning_note()
-        note_wechat = WECHAT_ANSWER_NOTE
+        note_qq = QQ_ANSWER_NOTE
 
     async def think_node(state: ChatState, config: RunnableConfig) -> dict:
         """节点二：原生深度思考（也是本链路的作答节点）。
@@ -1498,14 +1589,15 @@ def make_nodes(tool_node: ToolNode, llm_with_tools, role: str = "main"):
         model = llm_with_tools if rounds < MAX_TOOL_ROUNDS else llm
         model_messages = _with_answer_note(
             list(state.get("dialogue", [])) + list(state.get("tool_ctx", [])),
-            note=note_wechat
-            if _get_channel(config) in (CHANNEL_WECHAT, CHANNEL_HEARTBEAT)
+            note=note_qq
+            if _get_channel(config) in (CHANNEL_QQ, CHANNEL_HEARTBEAT)
             else note_default,
         )
 
         if emit is _noop:
             # 非流式（/chat 兼容）：一次取回完整结果
-            resp = await model.ainvoke(model_messages)
+            async with llm_slot("think"):
+                resp = await model.ainvoke(model_messages)
             reasoning = _str((resp.additional_kwargs or {}).get("reasoning_content"))
             content = _text_of(resp.content)
             calls = resp.tool_calls or []
@@ -1514,23 +1606,26 @@ def make_nodes(tool_node: ToolNode, llm_with_tools, role: str = "main"):
             content_parts: list[str] = []
             sent = ""  # 已推送出去的清洗后正文，流式增量推送的基准
             acc = None
-            async for chunk in model.astream(model_messages):
-                rc = _str((chunk.additional_kwargs or {}).get("reasoning_content"))
-                if rc:
-                    reasoning_parts.append(rc)
-                    await emit("thinking", {"text": rc})
-                text = _text_of(chunk.content)
-                if text:
-                    content_parts.append(text)
-                    # 清洗必须在推送之前：前端气泡用的是流式累积文本（finalizeTurn 取
-                    # turn.aiText），必须与刷新后按 DB 还原的正文是同一份，否则实时有标题、
-                    # 刷新后没标题。_settled_len 保证首行定型前不判、不推。
-                    raw = "".join(content_parts)
-                    clean = _strip_leaked_sections(raw) if _settled_len(raw) else None
-                    if clean is not None and clean.startswith(sent) and len(clean) > len(sent):
-                        await emit("message", {"text": clean[len(sent):]})
-                        sent = clean
-                acc = chunk if acc is None else acc + chunk
+            # 闸包住整个 for 循环而不是单个 await：流式请求的生命周期是整段迭代，
+            # 提前放锁等于让别的会话插进这条还没结束的请求——正是要避免的。
+            async with llm_slot("think-stream"):
+                async for chunk in model.astream(model_messages):
+                    rc = _str((chunk.additional_kwargs or {}).get("reasoning_content"))
+                    if rc:
+                        reasoning_parts.append(rc)
+                        await emit("thinking", {"text": rc})
+                    text = _text_of(chunk.content)
+                    if text:
+                        content_parts.append(text)
+                        # 清洗必须在推送之前：前端气泡用的是流式累积文本（finalizeTurn 取
+                        # turn.aiText），必须与刷新后按 DB 还原的正文是同一份，否则实时有标题、
+                        # 刷新后没标题。_settled_len 保证首行定型前不判、不推。
+                        raw = "".join(content_parts)
+                        clean = _strip_leaked_sections(raw) if _settled_len(raw) else None
+                        if clean is not None and clean.startswith(sent) and len(clean) > len(sent):
+                            await emit("message", {"text": clean[len(sent):]})
+                            sent = clean
+                    acc = chunk if acc is None else acc + chunk
             calls = (acc.tool_calls or []) if rounds < MAX_TOOL_ROUNDS else []
             reasoning = "".join(reasoning_parts)
             content = "".join(content_parts)
@@ -2174,19 +2269,23 @@ async def compress_history(
 
         # 尝试调用 LLM 生成摘要
         try:
-            # 调用 LLM 压缩模型，传入系统提示和用户提示
-            resp = await _llm_compress.ainvoke(
-                [
-                    SystemMessage(content=COMPRESS_SYSTEM_PROMPT),
-                    HumanMessage(content=prompt),
-                ]
-            )
+            # 压缩是后台任务，最容易和用户对话抢同一份并发额度；套一层与压缩锁同长的
+            # 硬超时，宁可这轮不压、下轮再压，也不要让一个后台任务无限期占着名额等着。
+            async with asyncio.timeout(COMPRESSION_LOCK_TIMEOUT):
+                # 调用 LLM 压缩模型，传入系统提示和用户提示
+                async with llm_slot("compress"):
+                    resp = await _llm_compress.ainvoke(
+                        [
+                            SystemMessage(content=COMPRESS_SYSTEM_PROMPT),
+                            HumanMessage(content=prompt),
+                        ]
+                    )
             # _llm_compress.ainvoke 返回: AIMessage 对象
             # 从响应中提取文本内容并去除首尾空白
             summary_text = _text_of(resp.content).strip()
             # _text_of 返回: str，抽取出的纯文本
         except Exception:
-            # 如果 LLM 调用失败，记录异常并保留原上下文，本轮不压缩
+            # 如果 LLM 调用失败（含排队超时），记录异常并保留原上下文，本轮不压缩
             logger.exception("压缩调用 LLM 失败，本轮保留原上下文 session=%s", session_id)
             return
 
@@ -2643,7 +2742,7 @@ async def build_workflow():
     # 30 多次调用（2026-10-07 那次长任务就是这么烧的）。
     tools += [list_files]
 
-    # 跨会话回忆：微信与网页各开一条会话（不共用是有意的，见 session_tools），于是「别的
+    # 跨会话回忆：QQ 与网页各开一条会话（不共用是有意的，见 session_tools），于是「别的
     # 会话里聊过什么」需要模型主动去查。数据源全在 database 里现成躺着，不需要任何 MCP，
     # 故与 list_files 一样放在这个 if 之外。
     tools += [list_conversations, recall_recent, recall_gist]
@@ -2684,6 +2783,13 @@ async def build_workflow():
     # 删文件是唯一带人工确认的工具，确认逻辑在工具内部用 interrupt() 完成（见 file_tools）。
     # 它不依赖任何 MCP 服务器，故无条件绑定；由 ToolNode 执行，interrupt() 会把整轮挂起。
     tools += [delete_file]
+
+    # 定时任务：scheduler.md 由心跳循环读取执行，工具只负责增删查改。
+    tools += [scheduler_tool]
+
+    # 资料库：两个只读工具，翻目录、看正文。没有写、没有删、不需要确认，
+    # 所以常绑；父子图都给——子 agent 干活时同样可能需要查资料。
+    tools += VIKING_TOOLS
 
     # 子工具表必须在这里、**在 todo_write 与 task 进父表之前**扣出来——此刻它天然不含
     # 这两个，不用再写一遍「扣掉谁」的名单。父专属的按名字扣（见 _PARENT_ONLY_TOOL_NAMES）。

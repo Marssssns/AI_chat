@@ -19,3 +19,6 @@ langchain-core>=0.3.0   # @tool / Document（langgraph 已传递引入，仅固�
 # 每重载一轮就把 AstrBot 实例堆起来。见 AstrBot/run_astrbot.py 与 backend/main.py 的 _start_astrbot。
 # 它本来已被 langchain / chromadb 传递引入，这里显式声明——传递依赖说没就没。
 filelock>=3.0.0
+
+# ── 心跳定时任务 ───────────────────────────────────
+croniter>=2.0.0   # cron 表达式算下一次执行时间

@@ -29,6 +29,7 @@ from backend.config import (
     LONG_TERM_MAX_LEN,
     RAG_CLEANUP_DAYS,
     RAG_ENABLED,
+    VIKING_AUTORECALL_ENABLED,
 )
 from backend.database import (
     SESSION_NAME_MAX_CHARS,
@@ -89,12 +90,29 @@ def _preload_rag_models() -> None:
             logger.exception("RAG 模型预热失败：%s，将延迟到首次使用时加载", label)
 
 
-# ── AstrBot：后端启动时一并拉起（微信通道靠它收消息）───────────────────
-# 微信那边要靠 AstrBot 收消息再转给本后端，两个进程分开起很容易漏掉一个，所以这里顺手拉起来。
+def _preload_viking_reranker() -> None:
+    """启动时预热资料库的重排模型。
+
+    只在自动检索开着的时候预热：那是个两 GB 的模型，不开自动检索就没人会用到它，
+    白占两 GB 内存、白等十几秒启动。关着的时候保持懒加载，真要用时再载。
+    """
+    if not VIKING_AUTORECALL_ENABLED:
+        return
+    try:
+        from backend.viking.retrieve import get_reranker
+
+        get_reranker()
+        logger.info("资料库重排模型预热完成")
+    except Exception:
+        logger.exception("资料库重排模型预热失败，将延迟到首次检索时加载")
+
+
+# ── AstrBot：后端启动时一并拉起（QQ 通道靠它收消息）───────────────────
+# QQ 那边要靠 AstrBot 收消息再转给本后端，两个进程分开起很容易漏掉一个，所以这里顺手拉起来。
 #
 # **必须走带单实例锁的 run_astrbot.py，不能直接 Popen(main.py)**：本后端用 uvicorn --reload
 # 跑，每热重载一轮都会重跑一遍 lifespan；直接跑 main.py 会让 AstrBot 实例越堆越多，而多个
-# 实例抢同一个微信长轮询会重复回复。锁由 AstrBot 进程自己持有，所以这里的重复调用是幂等的。
+# 实例抢同一个 QQ 连接会重复回复。锁由 AstrBot 进程自己持有，所以这里的重复调用是幂等的。
 ASTRBOT_HOME = Path(__file__).resolve().parent.parent / "AstrBot"
 ASTRBOT_PYTHON = ASTRBOT_HOME / "AstrBot" / "venv" / "Scripts" / "python.exe"
 ASTRBOT_LAUNCHER = ASTRBOT_HOME / "run_astrbot.py"
@@ -113,7 +131,7 @@ def _start_astrbot() -> None:
 
     missing = [p for p in (ASTRBOT_LAUNCHER, ASTRBOT_PYTHON) if not p.is_file()]
     if missing:
-        logger.warning("未找到 AstrBot（缺 %s），跳过启动；微信通道将不可用", missing[0])
+        logger.warning("未找到 AstrBot（缺 %s），跳过启动；QQ 通道将不可用", missing[0])
         return
 
     # 先探一次锁：已经在跑就别再开一个控制台，否则每轮热重载都会闪一个窗口出来。
@@ -139,14 +157,83 @@ def _start_astrbot() -> None:
             cwd=str(ASTRBOT_HOME),
             creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0),
         )
-        logger.info("AstrBot 已拉起（独立窗口），微信通道稍后就绪")
+        logger.info("AstrBot 已拉起（独立窗口），QQ 通道稍后就绪")
     except Exception:
-        logger.exception("启动 AstrBot 失败；微信通道将不可用")
+        logger.exception("启动 AstrBot 失败；QQ 通道将不可用")
 
 
-# ── LM Studio：后端启动时一并拉起（心跳的判断层 / 整理层要调本地模型）────────
-# 心跳这两层都只连 127.0.0.1:1234，服务没起来整轮就直接失败（不退回远端，见
-# backend/heartbeat/judge.py 的 _build_llm），所以跟 AstrBot 一样顺手拉一把。
+# ── NapCat：后端启动时一并拉起（QQ 客户端要注入 NapCat 才收得到消息）───
+# 整条链路是「QQ → NapCat 注入 → 反向 WS 连 AstrBot(6199) → 本后端」，NapCat 没起
+# 就等于断在第一步；跟 AstrBot 一样，开服顺手拉起来。
+#
+# 走 NapCat 自带的 launcher.bat：注入 QQ 要管理员权限，它会自己弹 UAC，然后开一个
+# Windows Terminal 跑注入——NapCat 的日志就在那个窗口里。带上 `-q QQ号` 走快速登录；
+# 没配 NAPCAT_QQ 就不带这个参数，退回扫码登录。
+#
+# **不能每轮热重载都起一次**：NapCat 注入的 QQ 是常驻 GUI 进程，重启它等于把人踢下线。
+# 所以已经在跑就直接跳过——uvicorn --reload 每改一次代码都会重跑 lifespan，不跳过的话
+# 会反复弹 UAC、反复抢登录。判断依据是 NapCatWinBootMain.exe（launcher 的后端进程，
+# 只有 NapCat 注入的实例才带它）：本机还常驻着别的 QQ 账号（SnowLuma 那套），只看
+# 「QQ.exe 在不在」会永远判成已在运行、NapCat 反而拉不起来。
+NAPCAT_HOME = Path(os.environ.get("NAPCAT_HOME") or r"D:\NapCat")
+NAPCAT_LAUNCHER = NAPCAT_HOME / "launcher.bat"
+NAPCAT_QQ = (os.environ.get("NAPCAT_QQ") or "").strip()
+
+
+def _napcat_running() -> bool:
+    """NapCat 注入的实例是否在跑（以 NapCatWinBootMain.exe 为准）。
+
+    查询失败时按「没在跑」处理——宁可多试一次，也别卡住启动。
+    """
+    try:
+        out = subprocess.run(
+            ["tasklist", "/FI", "IMAGENAME eq NapCatWinBootMain.exe", "/NH"],
+            capture_output=True,
+            text=True,
+        ).stdout
+    except Exception:
+        logger.warning("查询 NapCatWinBootMain.exe 进程失败，按未运行处理", exc_info=True)
+        return False
+    return "NapCatWinBootMain.exe" in out
+
+
+def _start_napcat() -> None:
+    """拉起 NapCat（即 QQ）。设 AICHAT_NO_NAPCAT=1 可整体跳过。
+
+    本后端通常不是管理员，launcher.bat 会自己弹 UAC 再提权；拒绝 UAC 的话脚本
+    静默退出，这里看不到失败——NapCat 有没有起来，以那个 Windows Terminal 窗口为准。
+    """
+    if os.environ.get("AICHAT_NO_NAPCAT") == "1":
+        logger.info("AICHAT_NO_NAPCAT=1，跳过 NapCat 启动")
+        return
+    if not NAPCAT_LAUNCHER.is_file():
+        logger.warning("未找到 NapCat 启动器 %s，跳过；QQ 通道将不可用", NAPCAT_LAUNCHER)
+        return
+    if _napcat_running():
+        logger.info("NapCat 实例已在运行，跳过启动")
+        return
+
+    cmd = ["cmd", "/c", str(NAPCAT_LAUNCHER)]
+    if NAPCAT_QQ:
+        cmd += ["-q", NAPCAT_QQ]
+    else:
+        logger.info("未配置 NAPCAT_QQ，本次 NapCat 走扫码登录")
+
+    try:
+        # CREATE_NEW_CONSOLE：给自己一个独立窗口。后端本来不是管理员时，这个窗口只
+        # 负责弹 UAC；后端本身就是管理员时，NapCat 直接在这里跑，日志也就看得见。
+        subprocess.Popen(
+            cmd,
+            cwd=str(NAPCAT_HOME),
+            creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0),
+        )
+        logger.info("NapCat 已拉起（QQ %s），登录完成后会自动连上 AstrBot", NAPCAT_QQ or "扫码")
+    except Exception:
+        logger.exception("启动 NapCat 失败；QQ 通道将不可用")
+
+
+# ── LM Studio：后端启动时一并拉起（开机顺手起一个本地模型服务）────────
+# 心跳已不调它（2026-10-27 决定），这里保留单纯是为了开机少一步手动操作。
 #
 # 走 `lms server start`（官方 CLI）而不是直接开 GUI：GUI 是 Electron 应用，从
 # uvicorn 这个进程里 spawn 出来后活不过几秒（Start-Process / cmd start / --headless
@@ -187,7 +274,7 @@ def _start_lm_studio() -> None:
         )
         logger.info("LM Studio 服务已拉起（端口 %s）", LM_STUDIO_PORT)
     except Exception:
-        logger.exception("启动 LM Studio 失败；心跳判断层将不可用")
+        logger.exception("启动 LM Studio 失败；本机需要本地模型时请手动拉起")
 
 
 @asynccontextmanager
@@ -198,9 +285,13 @@ async def lifespan(app: FastAPI):
     因此放到 lifespan 里构建一次，编译结果挂在 app.state.workflow 供请求复用。
     MCP 连接失败会在此抛出，导致应用启动失败（需求约定）。
     """
-    # 放在最前：AstrBot 要花几秒才连上微信，先把它甩出去，让它和下面的建表、工作流编译
+    # 放在最前：AstrBot 要花几秒才连上 QQ，先把它甩出去，让它和下面的建表、工作流编译
     # 并行跑。它是纯 fire-and-forget，不 await——AstrBot 起不来不该拖住后端。
     _start_astrbot()
+    # NapCat（QQ 客户端）也甩出去：扫码/快速登录要人花时间，不能让后端干等。
+    # 它连的是 AstrBot 的 6199，而 AstrBot 刚被甩出去、可能还没开始监听；
+    # NapCat 的 ws 客户端会自己重连，不必在这里等它。
+    _start_napcat()
     # 同上：LM Studio 的 server 也要几秒才就绪，先甩出去，别挡后面的建表和工作流编译。
     # 判断层 / 整理层每轮都会重连，起来晚一点不影响。
     _start_lm_studio()
@@ -231,12 +322,17 @@ async def lifespan(app: FastAPI):
     if RAG_ENABLED:
         _preload_rag_models()   # 预热两个嵌入模型，消除首次使用记忆的加载卡顿
 
+    _preload_viking_reranker()  # 自动检索开着时预热重排模型（关着就跳过，省两 GB）
+
     # 心跳调度器：跟在主图之后启动（它要复用 build_workflow 里那批工具实例，
     # 见 workflow.get_bound_tools），且在 uvicorn 的主 loop 上跑——不是线程也不是子进程，
     # 理由见 backend/heartbeat/scheduler.py 的模块 docstring。
+    from backend.heartbeat import execute as heartbeat_execute
     from backend.heartbeat.scheduler import scheduler as heartbeat_scheduler
 
-    heartbeat_scheduler.start(app.state.workflow, app.state.checkpointer)
+    heartbeat_scheduler.start(
+        app.state.workflow, app.state.checkpointer, heartbeat_execute.run
+    )
 
     try:
         yield
@@ -280,8 +376,8 @@ class ChatRequest(BaseModel):
     # 会话 ID。前端发起新会话时会带一个自己生成的；不带（或空串）则由后端随机生成，
     # 并通过响应 / SSE 的 session 事件回传，前端据此登记。
     session_id: str | None = None
-    # 渠道标识：网页前端不带（默认 web），微信插件带 "wechat"。它决定 head 里的渠道说明
-    # 与用哪一份输出约定（见 workflow.WECHAT_ANSWER_NOTE / _channel_block）。
+    # 渠道标识：网页前端不带（默认 web），QQ 插件带 "qq"。它决定 head 里的渠道说明
+    # 与用哪一份输出约定（见 workflow.QQ_ANSWER_NOTE / _channel_block）。
     channel: str | None = None
 
 
@@ -379,7 +475,7 @@ class OutboxAckRequest(BaseModel):
 
 @app.get("/internal/outbox")
 async def internal_outbox(request: Request, after_id: int = 0, limit: int = 20):
-    """微信插件拉取待发消息。只给 ready——pending 还在等 worker 生成文案。"""
+    """QQ 插件拉取待发消息。只给 ready——pending 还在等 worker 生成文案。"""
     _require_internal(request)
     from backend.heartbeat import store as hb_store
 
@@ -628,7 +724,7 @@ async def chat_answer(req: AnswerRequest, request: Request):
             detail="没有待处理的审批（可能已处理过、已经刷新过页面，或服务重启过）",
         )
 
-    # 续跑按网页端走（channel 缺省）。当前只有网页端能提交审批——微信端那一侧不做
+    # 续跑按网页端走（channel 缺省）。当前只有网页端能提交审批——QQ 端那一侧不做
     # 「回同意/拒绝」的回环，插件遇到审批只提示用户去网页端处理（见插件说明）。
     return await _stream_workflow(
         request,
@@ -825,7 +921,7 @@ class SessionRenameRequest(BaseModel):
     """会话重命名请求体。"""
 
     title: str
-    # 为真时只在**还没有名字**的会话上写（已有行就原样返回）。微信插件用它：
+    # 为真时只在**还没有名字**的会话上写（已有行就原样返回）。QQ 插件用它：
     # 插件每个进程启动都要给 `wechat` 那条会话报一次名，普通 upsert 会把用户手动改的名
     # 冲掉（「改过的名字又变了」的来源之一）。
     only_if_unnamed: bool = False
@@ -929,7 +1025,7 @@ def session_subscriptions_put(
         也不可能是一个来源；
       - 重复项（表的唯一约束挡着，去重只是为了让回显干净）。
 
-    **不检查来源会话是否存在**：来源还没写过任何东西（比如微信插件还没跑过）必须能被订阅，
+    **不检查来源会话是否存在**：来源还没写过任何东西（比如 QQ 插件还没跑过）必须能被订阅，
     与今天那份环境变量名单的做法一致；空来源、已软删的来源在取数那一步自然什么都取不到
     （fetch_* 都过滤 is_active=1），按构造就是惰性的。**别把这条「修」成 404。**
     """

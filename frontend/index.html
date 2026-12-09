@@ -360,6 +360,25 @@
     .row.ai   .bubble { background: var(--card-ai);   border-bottom-left-radius: 4px; }
     .stream-bubble { max-width: 78%; }   /* 流式消息包含思考/工具，略放宽 */
 
+    /* 待发送：生成中按了发送，消息先落到对话里排队，当前轮结束后自动发出。
+       降透明 + 虚线边框 + 右下角小字，三个信号叠起来才够明确——只降透明度看起来会像
+       「发不出去的灰按钮」，只加小字又容易被忽略。 */
+    .row.user.queued .bubble {
+      opacity: .62;
+      border: 1px dashed var(--accent-soft);
+      box-shadow: none;
+    }
+    .row.user.queued {
+      align-items: center;
+      gap: 6px;
+    }
+    .queued-tag {
+      font-size: 12px;
+      color: var(--text-muted);
+      white-space: nowrap;
+      animation: fadeIn .2s ease;
+    }
+
     /* ── AI 消息块：气泡 + 气泡外的「修改 / 重新生成」按钮 ── */
     /* 按钮要与气泡右边缘对齐，所以把两者放进同一个收缩到内容宽的容器：
        .ai-block 作为 flex item 是「收缩到适合」，短消息时它正好等于气泡宽，
@@ -690,18 +709,26 @@
     #send:active:not(:disabled) { transform: translateY(0); }
     #send:disabled { background: #D8C9AC; cursor: not-allowed; opacity: .6; }
 
-    /* 生成中：同一个按钮换成暂停语义（见 renderSendButton）。暂停永远可点，
-       所以 .pause 下不套用 :disabled 的灰化。 */
-    #send.pause { background: var(--accent-hover); }
-    .pause-icon { display: block; position: relative; width: 14px; height: 14px; }
-    .pause-icon::before, .pause-icon::after {
-      content: "";
-      position: absolute; top: 0; bottom: 0; width: 4px;
-      border-radius: 2px;
-      background: #fff;
+    /* 停止键：生成期间才出现，放在发送键左侧。刻意用次要色——它和发送键同时可见，
+       要一眼能分出「主操作是发消息，停下只是备选」。不生成时直接不占位（display:none），
+       免得输入框右侧常驻一个灰按钮。 */
+    #stop {
+      flex-shrink: 0;
+      width: 32px; height: 32px;
+      margin-right: 6px;
+      border: none;
+      border-radius: 50%;
+      background: #E3D4B8;
+      color: #8A7A61;
+      cursor: pointer;
+      display: none;
+      place-items: center;
+      transition: background .2s ease, transform .1s ease;
     }
-    .pause-icon::before { left: 1px; }
-    .pause-icon::after  { right: 1px; }
+    #stop.show { display: grid; }
+    #stop:hover  { background: #D6C3A1; }
+    #stop:active { transform: scale(.94); }
+    .stop-icon { display: block; width: 11px; height: 11px; border-radius: 2px; background: #7A6B54; }
   </style>
 </head>
 <body>
@@ -732,6 +759,7 @@
     <footer>
       <div class="input-box">
         <textarea id="input" rows="1" placeholder="输入消息，Enter 发送，Shift+Enter 换行"></textarea>
+        <button id="stop" title="停止生成"><span class="stop-icon"></span></button>
         <button id="send" disabled title="发送">➤</button>
       </div>
     </footer>
@@ -744,6 +772,7 @@
     const messagesEl = document.getElementById("messages");
     const inputEl = document.getElementById("input");
     const sendBtn = document.getElementById("send");
+    const stopBtn = document.getElementById("stop");
     const sessionListEl = document.getElementById("sessionList");
 
     // ── 多会话 ──────────────────────────────────────────────────────
@@ -866,6 +895,8 @@
     // 后端回退的判据是 (created_at, id) >= 锚点（见 database.rewind_session），
     // 前端必须切成同一个语义：只切该轮而留下更晚的消息，就会看到与库里不一致的「幽灵消息」。
     function truncateFromTurn(userRowEl) {
+      // 兜底：排队中的消息还没绑 chatLog，不会随下标一起消失，这里一并清掉
+      if (sendQueue.length) clearSendQueue();
       const entry = userRowEl && userRowEl._logEntry;
       if (entry) {
         const idx = chatLog.indexOf(entry);
@@ -1296,6 +1327,7 @@
     // 事件流与 /chat/stream 完全一致，区别只在端点（后端先在库里回退再入图）。
     function resendTurn(userRowEl, url, body, text) {
       if (streaming) return;
+      clearSendQueue();                      // 回退重发会截断该轮之后的 DOM，排队的行正好在里头
       truncateFromTurn(userRowEl);
       addUserMessage(text);
       setSending(true);
@@ -2031,12 +2063,22 @@
       bubble.className = "bubble";
       bubble.innerHTML = '<div class="typing"><span></span><span></span><span></span></div>';
       row.appendChild(bubble);
-      messagesEl.appendChild(row);
+      appendAiRow(row);
       scrollToBottom();
     }
     function hideTyping() {
       const row = document.getElementById("typing-row");
       if (row) row.remove();
+    }
+
+    // AI 行插在哪：必须排在**第一条待发送消息之前**。
+    // 生成期间用户又发了一条，那条排在气泡后面等；若 AI 继续 append 到末尾，视觉上就变成
+    // 「我发的第二句在回答第一句的气泡下面，回答第一句的内容在第二句下面」——顺序全乱。
+    // 所以所有 AI 行（打字动画、思考流、审批卡）统一走这里。
+    function appendAiRow(row) {
+      const firstQueued = messagesEl.querySelector(".row.user.queued");
+      if (firstQueued) messagesEl.insertBefore(row, firstQueued);
+      else messagesEl.appendChild(row);
     }
 
     // 错误提示
@@ -2071,48 +2113,45 @@
       if (followBottom) scrollToBottom();
     }
 
-    // 是否有一轮流在跑。发送按钮要在这个状态里换语义（发送 → 暂停），
-    // 所以它不能只由 inputEl.disabled 推导（生成期间输入框恰好是禁用的）。
+    // 是否有一轮流在跑。决定停止键显不显示、发送键的提示语（「当前这轮结束后发送」）。
+    // 输入框不受它影响——生成期间照常能打字、能发送（发送进排队队列）。
     let streaming = false;
-    // 本轮停在删除审批上。此时 streaming 仍为 true（输入框要锁住，否则用户能把新消息
-    // 塞进同一条还在 interrupt 上的 thread），但已经没有任何流可停——按钮不能再装成
-    // 「暂停」，否则点了什么也不会发生。
+    // 本轮停在删除审批上。此时 streaming 仍为 true（线程挂在 interrupt 上），但已经
+    // 没有任何流可停——停止键仍在，点它没意义（后端会回 idle），发送键禁用。
+    // 注意这只锁「发送键」，输入框照样能打字：排队的消息等审批答完再接上。
     let approvalPending = false;
 
     function setSending(sending) {
       streaming = sending;
       if (!sending) approvalPending = false;   // 本轮收尾了，等待态一并解除
-      inputEl.disabled = sending;
+      // 输入框不再禁用：生成期间允许继续打字和发送（发送走下面的排队逻辑）。
+      // 这是本次改动最核心的一句——早先 inputEl.disabled = sending 把整个输入区锁死了，
+      // 想补一句只能等模型说完。
       renderSendButton();
       // 回答生成期间冻结侧边栏：切换会话会让本轮回答落进错误的会话日志，
       // 因此这里直接禁用交互（与 DeepSeek 生成中侧边栏不可点的行为一致）。
       document.body.classList.toggle("sending", sending);
     }
 
-    // 同一个按钮的两种语义：空/暂停。生成中永远可点（暂停是幂等的，点两下也无妨）。
+    // 发送键语义固定为「发送」——生成中也照常可点，点了就排队（见 sendMessage）。
+    // 停止单独一个按钮（#stop），两个操作不再挤在同一个圆按钮上。
     function renderSendButton() {
+      stopBtn.classList.toggle("show", streaming);
+      sendBtn.textContent = "➤";
+      sendBtn.disabled = false;
       if (approvalPending) {
-        sendBtn.classList.remove("pause");
-        sendBtn.innerHTML = '<span class="pause-icon"></span>';
-        sendBtn.disabled = true;
-        sendBtn.title = "等你在对话里确认是否删除";
-      } else if (streaming) {
-        sendBtn.classList.add("pause");
-        sendBtn.innerHTML = '<span class="pause-icon"></span>';
-        sendBtn.disabled = false;
-        sendBtn.title = "暂停生成";
+        // 停在删除审批上时也允许排队：消息会挂着标「待发送」，等审批答完、那一轮真的
+        // 收尾时才发出去。不能靠禁用按钮拦——Enter 照样能触发发送，禁用只会造成
+        // 「按钮点不动但回车能发」的分裂感。
+        sendBtn.title = "等你确认删除后才发出";
       } else {
-        sendBtn.classList.remove("pause");
-        sendBtn.textContent = "➤";
-        sendBtn.title = "发送";
-        updateSendState();
+        sendBtn.title = streaming ? "当前这轮结束后发送" : "发送";
       }
+      updateSendState();
     }
 
     function updateSendState() {
-      if (streaming) return;     // 生成期间由暂停态接管，见 renderSendButton
-      const hasText = inputEl.value.trim().length > 0;
-      sendBtn.disabled = !hasText || inputEl.disabled;
+      sendBtn.disabled = inputEl.value.trim().length === 0;
     }
     function autoResize() {
       inputEl.style.height = "auto";
@@ -2178,7 +2217,75 @@
     // ── 一轮流式 AI 回答 ──
     let activeAbort = null;
 
-    // ── 暂停：让后端优雅地停下正在跑的工作流 ──────────────────────────────
+    // ── 待发送队列：生成期间发的消息先排队，当前轮到收尾时自动接着发 ─────────
+    // 三条不变量，破坏任一条都会导致「消息错位/重复」：
+    //   1) 排队消息**不进 chatLog**。chatLog 是落盘的历史，finalizeTurn 靠
+    //      chatLog[length-1]/[length-2] 反推「哪条用户消息对应这轮答案」；提前 push
+    //      会让这两个锚点指错位置。
+    //   2) 队列**按会话**归属（sendQueueSid）。切换会话后旧队列不能被执行新会话的
+    //      收尾捞走，否则消息会掉进别人的对话里。
+    //   3) 出队时才绑定 chatLog 条目（bindLogEntry），此时行已经在 DOM 里等着了。
+    let sendQueue = [];
+    let sendQueueSid = null;
+
+    function enqueueUserMessage(text) {
+      const rowEl = renderUserBubble(text);
+      rowEl.classList.add("queued");
+      rowEl.dataset.queued = "1";
+      const tag = document.createElement("div");
+      tag.className = "queued-tag";
+      tag.textContent = "待发送";
+      rowEl.insertBefore(tag, rowEl.firstChild);
+      sendQueue.push({ text, rowEl });
+    }
+
+    function clearSendQueue() {
+      for (const item of sendQueue) {
+        // 连带把气泡删掉：这些消息从没进过 chatLog，留着就是看不见的幽灵行。
+        if (item.rowEl) item.rowEl.remove();
+      }
+      sendQueue = [];
+    }
+
+    // 出队一条并把外观还原成「普通用户消息」，返回文本；空队列返回 null。
+    function dequeueUserMessage() {
+      const item = sendQueue.shift();
+      if (!item) return null;
+      const rowEl = item.rowEl;
+      if (rowEl) {
+        rowEl.classList.remove("queued");
+        delete rowEl.dataset.queued;
+        const tag = rowEl.querySelector(".queued-tag");
+        if (tag) tag.remove();
+      }
+      const entry = { role: "user", text: item.text };
+      chatLog.push(entry);
+      bindLogEntry(rowEl, entry);
+      saveHistory();
+      return { text: item.text, rowEl };
+    }
+
+    // 当前轮收尾时调用：有排队就立刻接上下一轮，返回 true 表示「已经接着跑了」——
+    // 调用方此时**不能**再 setSending(false)，否则按钮会在新一轮开始时闪回发送态。
+    function drainSendQueue() {
+      if (sendQueueSid !== currentSessionId) {   // 会话已经换了，旧队列作废
+        clearSendQueue();
+        return false;
+      }
+      const next = dequeueUserMessage();
+      if (!next) return false;
+      showTyping();
+      try {
+        startAiStream(next.text);
+      } catch (err) {
+        hideTyping();
+        showError("请求失败，请确认后端已启动：" + err.message);
+        setSending(false);
+      }
+      return true;
+    }
+
+
     // 「优雅」全在后端（见 /chat/pause）：只取消图任务、本轮不落库，被点名的会话会推
     // 一个 paused 收尾再推 done，所以前端**不需要**在这里 abort —— 断开 SSE 反而会让
     // 后端走「客户端跑了」那条路（收尾事件没人收，且日志语义不同）。
@@ -2240,7 +2347,7 @@
         bubble.appendChild(flow);
         block.appendChild(bubble);
         row.appendChild(block);
-        messagesEl.appendChild(row);
+        appendAiRow(row);                        // 插在待发送消息之前，见该处说明
         turn.bubble = bubble;
         turn.flow = flow;
         return bubble;
@@ -2358,10 +2465,19 @@
           }
           saveHistory();
         }
-        setSending(false);
-        activeAbort = null;
-        followBottomIfNeeded();
-        inputEl.focus();
+        // 收尾：先看有没有排队的消息。有就立刻接上下一轮（保持 sending=true，按钮不闪回
+        // 发送态），没有才真正回到可发送的静止态。
+        // 注意放在 setSending(false) 之前：drain 里会再 showTyping + startAiStream，
+        // 先 setSending(false) 会让 streaming 在两次调用之间短暂归零，触发一次多余的
+        // renderSendButton 与 focus。
+        if (!drainSendQueue()) {
+          setSending(false);
+          activeAbort = null;
+          followBottomIfNeeded();
+          inputEl.focus();
+        } else {
+          activeAbort = null;
+        }
       }
 
       const onEvent = (name, d) => {
@@ -2650,10 +2766,29 @@
 
     async function sendMessage() {
       const text = inputEl.value.trim();
-      if (!text || inputEl.disabled) return;
+      if (!text) return;
+
+      // ── 生成中的发送 = 排队，不是并发 ────────────────────────────────
+      // 为什么不真并发：后端的 thread 键就是 session_id（main.py 的 run_config），
+      // 同一会话跑两张图会共用同一个 checkpoint thread——后一张会读到前一张还没写完
+      // 的中间态，甚至互相覆盖，第二句直接「看不见你刚说的话」。所以这里串行化：
+      // 消息先上屏排着，当前这轮收尾时由 drainSendQueue 接着发。
+      // 另外前端渲染也只有**一份** turn 状态（streaming/activeAbort 都是单例），
+      // 真并发会立刻把两轮的事件流搅在一起。一句一句来，好处是每一轮都干净。
+      if (streaming) {
+        // 队列归属当前这轮所属的会话。正常情况下 sendQueueSid 已经是它（第一轮开始
+        // 时就记下了）；这里兜住异常，保证不会出现「没有归属者」的孤儿队列。
+        if (sendQueueSid === null) sendQueueSid = currentSessionId;
+        enqueueUserMessage(text);
+        inputEl.value = "";
+        autoResize();
+        updateSendState();
+        return;
+      }
 
       ensureSessionForSend(text);    // 新会话在首条消息时登记进侧边栏
       addUserMessage(text);          // 用户消息立即上屏 + 记入本地
+      sendQueueSid = currentSessionId;
       inputEl.value = "";
       autoResize();
       setSending(true);
@@ -2686,10 +2821,8 @@
       autoResize();
     });
     // 同一个按钮两种语义：生成中 = 暂停，否则 = 发送
-    sendBtn.addEventListener("click", () => {
-      if (streaming) pauseStream();
-      else sendMessage();
-    });
+    sendBtn.addEventListener("click", sendMessage);
+    stopBtn.addEventListener("click", pauseStream);
 
     // ── 侧边栏交互：新会话 / 折叠 ──
     document.getElementById("btnNewChat").addEventListener("click", newChat);

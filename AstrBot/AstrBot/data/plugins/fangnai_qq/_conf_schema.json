@@ -6,22 +6,56 @@
         "hint": "芳乃的工作流（D:\\Ai_chat）跑在这里。本机运行就是默认值。改了记得后端要在那个地址上真的起着。"
     },
     "session_id": {
-        "description": "💬 微信专用会话 ID",
+        "description": "💬 QQ 专用会话 ID",
         "type": "string",
         "default": "wechat",
-        "hint": "微信单独占一条会话、不与网页共用——共用就没法按渠道分出不同的提示词和输出格式。**起好名字就别再改**：改了就等于换了一条新会话，之前的微信对话不会跟过来。"
+        "hint": "沿用微信时期的会话 id，所以之前的聊天记录还在。**别再改**：改了就等于换了一条新会话，历史不会跟过来。"
     },
     "session_title": {
         "description": "🏷️ 会话在网页侧边栏显示的名字",
         "type": "string",
-        "default": "微信",
-        "hint": "插件启动后会给这条会话改一次名，你在网页侧边栏就能看见它、点进去读完整对话。"
+        "default": "QQ",
+        "hint": "只在这条会话还没有名字时写一次；已经叫「微信」就保留不动，免得覆盖你手动改的名。"
+    },
+    "group_session_id": {
+        "description": "👥 群聊会话 ID 前缀",
+        "type": "string",
+        "default": "qq_group",
+        "hint": "每个群会各自开一条会话，实际 id 是 `<前缀>_<群号>`（例如 qq_group_123456），不同群的上下文不会互相串。这个名字只作前缀，所以**别再改**，改了等于所有群都换新会话。必须与后端 `QQ_GROUP_SESSION_ID`（默认 qq_group）一致，后端按前缀识别群场合人格。"
+    },
+    "group_session_title": {
+        "description": "🏷️ 群聊会话在网页侧边栏显示的名字",
+        "type": "string",
+        "default": "QQ群",
+        "hint": "同样只在这条会话还没有名字时写一次。"
+    },
+    "seg_delay_min": {
+        "description": "⏳ 气泡间停顿下限（秒）",
+        "type": "float",
+        "default": 0.6,
+        "hint": "只在两条气泡之间随机停这么久，最后一条后面不等；设 0 就是连着发。",
+        "slider": {
+            "min": 0,
+            "max": 3,
+            "step": 0.1
+        }
+    },
+    "seg_delay_max": {
+        "description": "⏳ 气泡间停顿上限（秒）",
+        "type": "float",
+        "default": 1.6,
+        "hint": "实际间隔在 [下限, 上限] 之间逐条随机，所以长短不一。下限大于上限时按下限处理。",
+        "slider": {
+            "min": 0,
+            "max": 3,
+            "step": 0.1
+        }
     },
     "admin_only": {
-        "description": "🔒 只响应管理员的消息",
+        "description": "🔒 只响应管理员的消息（群里被 @ 除外）",
         "type": "bool",
         "default": true,
-        "hint": "管理员在 AstrBot 的 admins_id 里配置。谨慎关闭：芳乃握有文件读写工具，等于把你的机器交给任何能给这个号发消息的人。"
+        "hint": "管理员在 AstrBot 的 admins_id 里配置（填你的 QQ 号）。群里 @ 芳乃 的人不受这条限制，否则她在群里被点名也会装死。谨慎关闭：芳乃握有文件读写工具，等于把你的机器交给任何能给这个号发消息的人。"
     },
     "max_seg_chars": {
         "description": "✂️ 单条气泡的字数上限",
@@ -60,7 +94,7 @@
         "description": "📬 主动推送的投递地址",
         "type": "string",
         "default": "",
-        "hint": "格式 `平台id:消息类型:会话id`，例如 `weixin_personal:FriendMessage:o9cq80xx@im.wechat`。平台id 是 AstrBot 平台配置里的 id（不是 type）。**填了它，插件一启动就能主动找你**；不填就只能等你先说一句话，因为主动发送时没有 event 对象可取地址。"
+        "hint": "格式 `平台id:消息类型:会话id`，私聊例如 `napcat:FriendMessage:123456789`。平台id 是 AstrBot 平台配置里的 id（不是 type，也不是适配器类型 aiocqhttp）；会话id 私聊填你的 QQ 号、群聊填群号。**填了它，插件一启动就能主动找你**；不填就只能等你先说一句话，因为主动发送时没有 event 对象可取地址。"
     },
     "heartbeat_enabled": {
         "description": "💓 开启主动推送轮询",

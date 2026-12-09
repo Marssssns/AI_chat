@@ -20,10 +20,22 @@ venv/
 # ── RAG 向量库持久化数据（本地运行产生）────
 chroma_data/
 
+# ── 微调实验产物（数据、adapter、checkpoint 都是跑出来的，不入库）──
+finetune_run/
+
 # ── 本地运行日志 / 调试脚本 / 接口测试脚手架 ──
 *.log
+logs/
+# 跑服务时误把输出重定向到文件、在 Windows 上会真的生成一个叫 nul 的空文件
+nul
 # RAGAS 评测的运行产物（题目与脚本入库，跑出来的数据和报告不入库）
 eval/ragas_results/
+# 评测用的向量库与语料副本：每个都是几十上百 M，跑一次 prepare 就能重建
+eval/chroma_eval/
+eval/research50/chroma/
+eval/research50/corpus/
+eval/research50/vdocs/
+eval/research50/runs/
 _ex_tools_probe.py
 _native_context_probe.py
 _todo_write_probe.py
@@ -35,6 +47,19 @@ test_main.http
 # 改大文件前留的整文件备份（如 backend/workflow.py.bak）。没有 git 之外的版本控制
 # 兜底，所以本地留着当回滚点，但不该入库——它是一份会立刻过期的旧副本。
 *.bak
+
+# ── 资料库（VIKING）──────────────────────
+# docs/ 是 BENCHMARK 内容：从 VIKING_SOURCE_DIR 复制一份再拆分出来的派生产物。
+# 原件待在那个目录里（只读），docs/ 可以由 backend.viking.split 重新生成，
+# 所以它是数据不是源码，不入库。卡片清单同理，跑一次 summarize 就能重来。
+# 但 backend/viking/*.py 是源码，照常入库。
+viking_data/
+
+# ── 第三方上游源码副本 ──────────────────
+# ragas-main/ 是 RAGAS 官方仓库的整包下载（47M，其中两个演示 GIF 就占 31M）。
+# 它是查资料用的参考副本，不改一行、也不能靠它跑——venv 里装的是同版本的 pip 包。
+# 放进来的话 git 历史会永久背着这 47M，所以不入库。
+ragas-main/
 
 # ── MCP 写文件：编译产物与 AI 写入目录 ──
 # vendor/markdown-writer-mcp/ 是 Go 源码（入库，便于重建）；
@@ -48,9 +73,9 @@ ai_output/
 vendor/open-websearch/node_modules/
 
 # ── AstrBot：整套发行版不入库，只收留我们自己写的那个插件 ──
-# AstrBot/ 是第三方发行版（含 535M venv、176M data、SQLite 库与微信 token），
+# AstrBot/ 是第三方发行版（含 535M venv、176M data、SQLite 库与 QQ 登录凭据），
 # 它物理待在 data/plugins/ 下才能被加载，所以只能连窝一起放进仓库；
-# 但真正需要版本管理的只有 data/plugins/fangnai_wechat/ 那四个文件。
+# 但真正需要版本管理的只有 data/plugins/fangnai_qq/ 那四个文件。
 #
 # 下面每一层的「放行」都不能省：gitignore 的规矩是**父目录一旦被忽略，
 # 就无法再单独放行里面的文件**，所以要逐层把目录本身重新放行。
@@ -61,4 +86,4 @@ vendor/open-websearch/node_modules/
 /AstrBot/AstrBot/data/*
 !/AstrBot/AstrBot/data/plugins/
 /AstrBot/AstrBot/data/plugins/*
-!/AstrBot/AstrBot/data/plugins/fangnai_wechat/
+!/AstrBot/AstrBot/data/plugins/fangnai_qq/

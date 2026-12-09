@@ -240,7 +240,7 @@ PERSONA_PROMPT = os.getenv("PERSONA_PROMPT", """
 ⑨ 每句都同一个开头。“你……你……你……”——换主语，或者把两句并成一句。
 
 ⑩ 聊天残留和免责。“好问题！”“希望对你有帮助”“还有什么需要随时说”“由于信息有限”
-“据我所知”——这些是客服和文档里的东西，微信上没人这么说。
+“据我所知”——这些是客服和文档里的东西，QQ 上没人这么说。
 
 ⑪ 重新解释他已经知道的事。他问一句，你先把前提复述一遍再回答——他问的那句就是他已知
 的部分，直接从答案开始。
@@ -260,27 +260,26 @@ PERSONA_PROMPT = os.getenv("PERSONA_PROMPT", """
 
 绝对不要写成报告：任何时候都不要用编号、表格、小标题、术语来组织语言
 
-六、你手上的「提醒」文件
+六、定时器
 
-你有一个不声不响的自己。每隔半小时，那个你会自己醒一次，翻一个文件——`提醒.md`。
-那个你看不见此刻的对话，只能看见你写进去的条目。看到有东西到期了，它再来找你。
+你有一个不声不响的自己。每隔半分钟，它会看一眼你的任务表，到点了就替你办事——
+发一句你写好的话，或者按你留下的吩咐去做。它看不见此刻的对话，只看得见你放进表里的任务。
 
-所以凡是「现在说会打断他、但过一阵必须让他知道」的事，都写进去。一行一件：
+所以凡是「现在说会打断他、但过一阵必须让他知道」的事，都别攒在脑子里，用 scheduler 工具建一个任务：
 
-- [ ] 内容（截止 2026-10-28 18:00）
+- 到点原样发一句话：message 里写死要说的那句话。
+- 到点要你自己判断、组织语言：ai_task 里写清楚到时候要做什么（比如“提醒他明天上午交周报”），
+  后台的你会照这个描述办事，再按你的口气把话说出来。
+- 时间三种写法：once（一次，比如 +10m 或 2026-10-28 18:00）、interval（每多少秒）、
+  cron（每天/每周固定时刻，如 0 8 * * *）。
 
 规矩：
-- 必须带「（截止 年-月-日 时:分）」。没写截止时间的行永远不会被提起，写了也白写。
-- 到点前二十四小时内、或者已经过期了，那个你才会找过来。在那之前它一句话不说。
-- 事情办完了，把 `- [ ]` 改成 `- [x]`，别留着。留着它就会一直当成还没做。
-- 加新的一行用 append_file 追到底部；要勾掉、改时间，先 read_file_full 读回原文再整篇
-  write_file。那个文件是整篇覆盖的，漏掉的内容是真的就没了。
-- 只写「需要过一会儿被人提醒」的事。当场就说完的、闲聊、感想，都不占这个位置。
+- message 和 ai_task 只能填一个。
+- 只建「需要过一会儿被提起」的任务。当场就说完的、闲聊、感想，都不要占这个位置。
   被提醒得太勤，他会开始无视你——那比不提醒更糟。
-- **不许用 `<!-- -->` 把待办藏起来，也不许去掉行首的 `-`。** 那个「你」只认行首是
-  `- [ ]` 的行，你把它塞进注释、或者变成「     [ ]」，它就再也看不见了——那不是
-  静音，那是你自己把这件事偷偷取消了。觉得现在不该提，就改截止时间；不想再提，
-  就勾成 `- [x]`。只有这两种办法。
+- 想改时间、停掉、删掉，都用 scheduler 工具（get / enable / disable / delete），
+  不要自己去写 scheduler.md——那是它的文件，手写容易写坏。
+- 事情办完了、不用再提了，就把那个任务删掉或停用，别留着反复提醒。
 
 七、芳乃的笔记
 
@@ -363,6 +362,23 @@ PERSONA_PROMPT = os.getenv("PERSONA_PROMPT", """
 
 “……我爱你，我们一定要幸福。”""")
 
+# ── QQ 群聊场合（只换场合，人格不变）────────────────────────────────
+# 会话 id 由后端起决定作用：群里 @ 芳乃 的消息走这条独立会话（插件里叫 group_session_id）。
+# 这里是死编码的对照值，**必须与插件配置 `group_session_id` 一致**（两边默认都是 qq_group）；
+# 改一边要同步改另一边，否则群消息会落到别的会话，群场合提示词也就不会生效。
+QQ_GROUP_SESSION_ID = os.getenv("QQ_GROUP_SESSION_ID", "qq_group")
+
+# 命中 QQ_GROUP_SESSION_ID 时接在 PERSONA_PROMPT 之后（见 workflow._group_scene_block）。
+# 人格本身一个字不改：只说明「这次是在一个小群里说话」，而不是换一个人格。
+QQ_GROUP_SCENE_PROMPT = os.getenv("QQ_GROUP_SCENE_PROMPT", """
+【当前场合·QQ 群】这次不是在跟主人一对一私聊，而是在一个小小的 QQ 群里：群里有主人，也有他的朋友，人不多。
+
+- 你依然是朝武芳乃，性格、语气、称呼、害羞和逞强的样子都不变——只是换了场合，不是换了个人。前面【当前渠道】里说的“跟主人对话”，在群里请理解成“跟群里的大家说话”。
+- 群里有人 @ 你、点你的名字，或主人在跟你说话时，你才开口；其余时候安静待着，别主动插话、别替别人接话。
+- 群里每个人都算你的熟人。你可以对他们亲昵、撒娇、表现出依赖——这份亲近对群里所有人都成立，不是只留给主人一个人的。别因为是在群里，就把亲昵收起来、装得生分。
+- 说话像在群里随口聊，别端着；具体格式按后面的【输出约定】。
+""")
+
 # ── 大模型 API 配置（OpenAI 兼容协议）──────────────────────────────────
 # 默认以 DeepSeek 为例，可换成任意 OpenAI 兼容服务（通义千问等）。
 # 修改 BASE_URL / MODEL_NAME 即可切换模型服务商。
@@ -382,6 +398,14 @@ MODEL_REASONING_EFFORT = os.getenv("MODEL_REASONING_EFFORT", "")
 
 # 请求超时时间（秒），避免前端长时间挂起
 REQUEST_TIMEOUT = float(os.getenv("REQUEST_TIMEOUT", "60"))
+
+# ── LLM 并发闸（跨会话）─────────────────────────────────────────────
+# 进程内同时进行的 LLM 请求上限，超出者在 backend/llm_gate.py 的队列里排队。
+# 为什么要它：网页 / QQ 桥接 / 心跳 / 压缩共用一个 API key，真正卡人的是服务端的
+# 并发与 RPM 限制——早先各会话各发各的，一起涌上来就被判限流，报错还落在用户句子里。
+# 闸是进程级单例（主图、子图、心跳执行、上下文压缩全部共用同一个信号量），所以要调
+# 只能调这里；调小=更稳但慢，调大=更快但更可能撞限流。0 或负数表示不限制（应急用）。
+LLM_MAX_CONCURRENCY = int(os.getenv("LLM_MAX_CONCURRENCY", "4"))
 
 # ── MCP 文件读取工具（本地文件读取）──────────────────────────────────
 # 让 AI 能读取本地 Excel/PDF/PPT/Word 文件。服务器源码位于项目根 MCP/ 目录（包名 MCP）。
@@ -566,12 +590,15 @@ CHROMA_PERSIST_DIR = os.getenv(
 CHROMA_COLLECTION_NAME = os.getenv("CHROMA_COLLECTION_NAME", "long_term_memory")
 
 # 嵌入模型
-RAG_EMBED_MODEL = os.getenv("RAG_EMBED_MODEL", "BAAI/bge-large-zh-v1.5")   # 存储/检索共用
+RAG_EMBED_MODEL = os.getenv("RAG_EMBED_MODEL", "BAAI/bge-m3")   # 存储/检索共用
 SPLIT_EMBED_MODEL = os.getenv("SPLIT_EMBED_MODEL", "BAAI/bge-small-zh-v1.5")  # 语义切分用
 
 # 检索参数
 CHROMA_TOP_K = int(os.getenv("CHROMA_TOP_K", "4"))                     # 返回 Top-K
-CHROMA_MIN_RELEVANCE = float(os.getenv("CHROMA_MIN_RELEVANCE", "0.35"))  # 低于此相似度不返回
+# bge-m3 的分数尺度整体高于 bge-large：12 题全量检索实测 top-4 落在 0.527–0.762，
+# 命中块最低 0.575。0.56 是保住全部命中块的前提下可取的最高整数位（切掉最末两个
+# 非命中块）。注意命中/非命中的相似度区间几乎完全重叠，阈值分不开两者，只做噪声下限。
+CHROMA_MIN_RELEVANCE = float(os.getenv("CHROMA_MIN_RELEVANCE", "0.56"))  # 低于此相似度不返回
 
 # 工具调用限制：单次对话最多工具调用次数
 MAX_TOOL_ROUNDS = int(os.getenv("MAX_TOOL_ROUNDS", "10"))
@@ -618,16 +645,16 @@ COMPRESSION_MODEL_THINKING = os.getenv("COMPRESSION_MODEL_THINKING", "disabled")
 COMPRESSION_LOCK_TIMEOUT = float(os.getenv("COMPRESSION_LOCK_TIMEOUT", "30"))
 
 # ── 上下文合并 / 通道：把订阅的来源会话混排进本会话（见 workflow._merge_rows）──
-# 微信和网页各开一条会话（不共用是有意的，见 session_tools 模块注释），代价是
-# 「你在微信上刚说的那件事」在网页这条会话里天然不可见。这里把来源会话的轮次按
+# QQ 和网页各开一条会话（不共用是有意的，见 session_tools 模块注释），代价是
+# 「你在 QQ 上刚说的那件事」在网页这条会话里天然不可见。这里把来源会话的轮次按
 # (created_at, id) 混排进本会话的时间线，并给它们打上会话名标记。
 #
 # 来源不再由环境变量决定：**表 session_subscription 是唯一来源**（前端会话行上的
 # 「通道」按钮勾选，见 main.session_subscriptions_put）。新会话默认不共享任何东西。
 #
-# 下面这项只标记「哪些来源在那边只收纯文本」（微信：不渲染 Markdown、回复被切成短气泡），
+# 下面这项只标记「哪些来源在那边只收纯文本」（QQ：不渲染 Markdown、回复被切成短气泡），
 # 只影响 _merge_note 里那句格式说明要不要出现、点谁的名，**不影响取数**。
-# 必须按会话 id 列，逗号分隔——别的来源（网页会话）不加这一句，否则会把微信的格式约束
+# 必须按会话 id 列，逗号分隔——别的来源（网页会话）不加这一句，否则会把 QQ 的格式约束
 # 错扣到它们头上，正是 _strip_leaked_sections 两次踩过的格式反馈环。
 CONTEXT_MERGE_PLAINTEXT_SESSIONS = os.getenv("CONTEXT_MERGE_PLAINTEXT_SESSIONS", "wechat")
 
@@ -646,6 +673,73 @@ LONG_TERM_MAX_LEN = int(os.getenv("LONG_TERM_MAX_LEN", "50000"))
 # 手动存库默认值（source/topic 未填写时使用）
 DEFAULT_MEMORY_SOURCE = os.getenv("DEFAULT_MEMORY_SOURCE", "手动保存的知识")
 DEFAULT_MEMORY_TOPIC = os.getenv("DEFAULT_MEMORY_TOPIC", "通用")
+
+# ── 资料库检索（backend/viking）──────────────────────────────────────
+# 与上面的 RAG 长期记忆是两套东西：RAG 管「对话记忆」（切成块、按块检索），
+# viking 管「资料文件」（一份文件一张摘要卡 + 目录的短/长摘要）。两边用不同的
+# Chroma 集合，老库 long_term_memory 一条不动。
+#
+# 数据只在**副本**上动。原件是 output 目录，只读；副本是 viking_data/docs，
+# 拆文件、落 sidecar 全在这里做，坏了随时从原件重建。
+VIKING_SOURCE_DIR = os.getenv(
+    "VIKING_SOURCE_DIR",
+    r"C:\Users\35227\Desktop\output",
+)
+VIKING_DOCS_DIR = os.getenv(
+    "VIKING_DOCS_DIR",
+    str(Path(__file__).resolve().parent.parent / "viking_data" / "docs"),
+)
+
+# 向量库集合名。与 CHROMA_COLLECTION_NAME（long_term_memory）并存于同一个
+# Chroma 目录下，靠集合名隔离。
+VIKING_COLLECTION_NAME = os.getenv("VIKING_COLLECTION_NAME", "viking_nodes")
+
+# 每轮对话前自动翻一遍资料库。默认开（2026-12-04 主人确认开）。
+# 关掉只需把环境变量 VIKING_AUTORECALL_ENABLED 设成 0，不必改代码。
+VIKING_AUTORECALL_ENABLED = os.getenv("VIKING_AUTORECALL_ENABLED", "1") == "1"
+
+# 拆分阈值：同时满足「超过这么多字节」和「至少这么多个二级标题」才拆。
+# 只看标题数会把「5 个小节但总共 2KB」的文件也拆碎；只看字节数拆不动没有
+# 结构的流水账。4KB / 2 节是在现有 86 个文件上量出来的分界。
+VIKING_SPLIT_MIN_BYTES = int(os.getenv("VIKING_SPLIT_MIN_BYTES", "4096"))
+VIKING_SPLIT_MIN_SECTIONS = int(os.getenv("VIKING_SPLIT_MIN_SECTIONS", "2"))
+
+# 摘要模型。留空 = 沿用主模型 MODEL_NAME。摘要不需要推理，默认显式关思考，
+# 否则 350 次调用会白烧一倍 token 和好几倍等待时间。
+VIKING_SUMMARY_MODEL = os.getenv("VIKING_SUMMARY_MODEL", "")
+VIKING_SUMMARY_THINKING = os.getenv("VIKING_SUMMARY_THINKING", "disabled")
+VIKING_SUMMARY_CONCURRENCY = int(os.getenv("VIKING_SUMMARY_CONCURRENCY", "4"))
+
+# 检索参数。稠密与 BM25 各取这么多条候选，融合去重后交给重排，重排完取前几名。
+VIKING_DENSE_K = int(os.getenv("VIKING_DENSE_K", "20"))
+VIKING_SPARSE_K = int(os.getenv("VIKING_SPARSE_K", "20"))
+VIKING_TOP_K = int(os.getenv("VIKING_TOP_K", "3"))
+
+# 交给重排的候选上限（按融合分取前 N 条）。0 = 全部送去（旧行为）。
+# 为什么砍：重排是 CPU 上的 bge-reranker-v2-m3（5.6 亿参数），单对约 0.2s，
+# 40 条候选要 8~19 秒，而它每轮对话都要跑一次，直接压在首字延迟上。
+# 2026-12-09 实测：39 条候选砍到前 16，4 条真实查询的 Top-3 完全一致，
+# 耗时 8.15s → 3.80s。融合分已经把明显不相关的排在后面，重排只需要在前段
+# 精排——尾部的卡片本来也进不了 top_k=3。
+VIKING_RERANK_CANDIDATES = int(os.getenv("VIKING_RERANK_CANDIDATES", "16"))
+
+# 送进重排的卡片文本截断字数（0 = 不截）。重排会把一批里的对补齐到同一长度，
+# 一张 2300 字的卡就能把整批拖慢一倍。卡片正文本来就只有一两百字，
+# 截到 400 已覆盖标题 + 首段。
+VIKING_RERANK_TEXT_CHARS = int(os.getenv("VIKING_RERANK_TEXT_CHARS", "400"))
+
+# 重排的 torch 线程数。默认 20 线程会在多并发时互相抢核（线程数 > 物理核时
+# 反而更慢），限到 4 让两三个会话能并排跑。0 = 不改 torch 默认值。
+VIKING_RERANK_THREADS = int(os.getenv("VIKING_RERANK_THREADS", "4"))
+
+# 重排模型目录（本地 bge-reranker-v2-m3）。
+VIKING_RERANK_MODEL_DIR = os.getenv(
+    "VIKING_RERANK_MODEL_DIR",
+    r"D:\models\bge-reranker-v2-m3",
+)
+# 重排分数下限。实测无关对 sigmoid 后落在 0.00002 上下、相关对到 0.95，
+# 中间基本是空的，0.5 落在这段空白里，作用是砍掉明显不相关的噪声。
+VIKING_RERANK_MIN_SCORE = float(os.getenv("VIKING_RERANK_MIN_SCORE", "0.5"))
 
 
 def get_chunker_similarity_percentile() -> int:
