@@ -61,6 +61,18 @@ viking_data/
 # 放进来的话 git 历史会永久背着这 47M，所以不入库。
 ragas-main/
 
+# ── 本地专用、不随仓库分发的目录 ────────
+# vendor/ 是三份别人写的开源项目原样拷贝（69M）：markdown-writer-mcp（Go）、
+# open-websearch（Node）、mcp-servers（官方参考服务器）。它们不是本项目代码，
+# 属于「按需放回本机」的依赖，各自的上游见 README「需要额外准备的东西」一节。
+# 缺了不会报错，对应 MCP 能力只降级（见 workflow._load_write_tools / _load_web_search_tools）。
+vendor/
+# 微调课程/ 是学习笔记，调试人格/ 是人格调试的过程记录，都不属于项目产出。
+微调课程/
+调试人格/
+# 标准 是一份 381 字节的旧记事本（后端/前端/数据库选型各一行），内容已并进 AGENTS.md。
+/标准
+
 # ── MCP 写文件：编译产物与 AI 写入目录 ──
 # vendor/markdown-writer-mcp/ 是 Go 源码（入库，便于重建）；
 # 二进制是本机 go build 的产物，不入库，缺失时只降级不报错（见 workflow._load_write_tools）。
