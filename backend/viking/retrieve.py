@@ -170,6 +170,27 @@ def load_corpus() -> list[dict]:
         return _bm25_docs
 
 
+def invalidate_corpus() -> None:
+    """丢掉内存里的 BM25 语料，下次检索重新从库里读。
+
+    param: 无
+    做什么的: 让「刚写进库的新卡片」能被立刻搜到
+    大致流程与解释:
+        1. load_corpus 的缓存默认不过期（理由写在它自己的注释里：卡片不会在
+           运行中变化）。会话里用 viking_write 改库这件事打破了那个前提，
+           所以写完之后必须显式作废一次
+        2. 只清引用不清重排模型：重排模型是两 G 的权重，跟语料无关
+        3. 两个变量必须一起清：只清 _bm25 而留着 _bm25_docs，sparse_search
+           会拿旧语料配新索引，分数全乱
+    return: 无
+    """
+    global _bm25, _bm25_docs
+    with _bm25_lock:
+        _bm25 = None
+        _bm25_docs = []
+    logger.info("BM25 语料已作废，下次检索重新加载")
+
+
 def dense_search(query: str, k: int = VIKING_DENSE_K) -> list[dict]:
     """稠密路检索。
 
@@ -365,24 +386,59 @@ def rerank(query: str, hits: list[dict], top_k: int = VIKING_TOP_K) -> list[dict
     return scored
 
 
-def search(query: str, top_k: int = VIKING_TOP_K) -> list[dict]:
+def _in_scope(uri: str, scope: str) -> bool:
+    """判断一张卡是否落在限定的目录里。
+
+    param: uri - 卡片指向的路径
+           scope - 限定目录的相对路径，空串表示不限
+    做什么的: 前缀比较，但要求「目录」后面紧跟斜杠
+    大致流程与解释:
+        1. 不补斜杠的话 `a/b.md` 会被 `a` 的限定误收进来——`ab.md` 也是同理，
+           所以必须比到分隔符为止
+        2. 目录自己的卡（uri 恰好等于 scope）也算在范围内：问「这个目录讲了什么」
+           时，目录本身的导览卡正该被搜出来
+    return: 命中返回 True
+    """
+    if not scope:
+        return True
+    return uri == scope or uri.startswith(f"{scope}/")
+
+
+def search(
+    query: str,
+    top_k: int = VIKING_TOP_K,
+    scope: str = "",
+) -> list[dict]:
     """完整检索：两路召回 → 融合 → 去重 → 重排 → 折叠 → 取前几名。
 
     param: query - 用户问题
            top_k - 最终返回几条
+           scope - 只在某个目录范围内找，空串表示全库
     做什么的: 串起整条链路
     大致流程与解释:
         1. 查询去空白后为空直接返回，省掉一次模型调用
         2. 两路各自检索，互不依赖，谁空了都不影响另一路
-        3. 融合后去重，再交重排。重排是唯一把关的地方
-        4. 折叠必须放在截断之前：先截三个再折叠，被重复项挤掉的那个名额补不回来
+        3. 带了 scope 就先按全库召回、再按前缀筛：只召回前 20 条再筛的话，
+           一个只有三份文件的小目录几乎永远筛不出东西——它挤不进全库前 20
+        4. 融合后去重，再交重排。重排是唯一把关的地方
+        5. 折叠必须放在截断之前：先截三个再折叠，被重复项挤掉的那个名额补不回来
     return: 卡片列表，每项含 uri/kind/title/text/rerank
     """
     text = (query or "").strip()
     if not text:
         return []
-    dense = dense_search(text)
-    sparse = sparse_search(text)
+    folder = (scope or "").strip().replace("\\", "/").strip("/")
+    if folder:
+        # 限定范围时把召回量放到全库大小：筛完还剩多少算多少，不靠运气
+        total = get_collection().count()
+        corpus = len(load_corpus())
+        dense = dense_search(text, k=total or 1)
+        sparse = sparse_search(text, k=corpus or 1)
+        dense = [hit for hit in dense if _in_scope(hit["uri"], folder)]
+        sparse = [hit for hit in sparse if _in_scope(hit["uri"], folder)]
+    else:
+        dense = dense_search(text)
+        sparse = sparse_search(text)
     fused = fuse(dense, sparse)
     unique = dedupe(fused)
     scored = rerank(text, unique, top_k=len(unique))

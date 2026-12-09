@@ -36,7 +36,9 @@ def _brief(value, limit: int) -> str:
     return flat[:limit] + f"…(共 {len(flat)} 字)"
 
 # 不进心跳执行层的工具：理由见模块 docstring
-EXCLUDED_TOOLS = {"delete_file", "task"}
+# viking_write 也在里面：它每次写入要重算三张卡、花十几秒，而心跳一轮本身有
+# 总超时；更要紧的是没人值守，写坏了没人当场看见。
+EXCLUDED_TOOLS = {"delete_file", "task", "viking_write"}
 
 EXEC_SYSTEM = """你是芳乃的后台执行进程。现在没有人在看着屏幕，你在替主人处理一件他已经授权你自动处理的事。
 

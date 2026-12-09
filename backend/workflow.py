@@ -153,7 +153,7 @@ from backend.rag.file_tools import (
 )
 from backend.rag.tools import retrieve_memory
 from backend.session_tools import list_conversations, recall_gist, recall_recent
-from backend.viking.tools import VIKING_TOOLS
+from backend.viking.tools import VIKING_TOOLS, VIKING_WRITE_TOOL
 from backend.web_tools import fetch_rendered_full, fetch_rendered_preview
 
 logger = logging.getLogger(__name__)
@@ -169,12 +169,15 @@ apply_patches()
 #     而它又写不进结论里——回忆是父 agent 的活。
 #   - scheduler：定时任务写进 scheduler.md 后由心跳跨轮执行，属于长期安排；任务名、
 #     时间点写歪了没人当场发现，不该交给只看得到单轮的子 agent。
+#   - viking_write：它会真改资料库，而且一次写入会连带重算三张卡（要花十几秒）。
+#     子 agent 只看得到单轮、写完也没人当场核对，出问题要等下一次检索发现。
 _PARENT_ONLY_TOOL_NAMES = frozenset({
     DELETE_FILE_TOOL_NAME,
     "list_conversations",
     "recall_recent",
     "recall_gist",
     "scheduler",
+    "viking_write",
 })
 
 # 跨轮回带时允许「按地址重新读盘」的纯文本后缀。非此列的（docx/pdf/xlsx 等）直接走
@@ -2787,9 +2790,13 @@ async def build_workflow():
     # 定时任务：scheduler.md 由心跳循环读取执行，工具只负责增删查改。
     tools += [scheduler_tool]
 
-    # 资料库：两个只读工具，翻目录、看正文。没有写、没有删、不需要确认，
+    # 资料库：四个只读工具，翻目录、看正文、按意思搜、按原文找字。没有删、不需要确认，
     # 所以常绑；父子图都给——子 agent 干活时同样可能需要查资料。
     tools += VIKING_TOOLS
+
+    # 写入工具单列：它真会改资料库，只给主对话（名字已进 _PARENT_ONLY_TOOL_NAMES，
+    # 下面扣子工具表时会自动滤掉）。
+    tools += [VIKING_WRITE_TOOL]
 
     # 子工具表必须在这里、**在 todo_write 与 task 进父表之前**扣出来——此刻它天然不含
     # 这两个，不用再写一遍「扣掉谁」的名单。父专属的按名字扣（见 _PARENT_ONLY_TOOL_NAMES）。

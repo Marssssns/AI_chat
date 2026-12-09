@@ -5,5 +5,5 @@
 互不影响。
 
 模块顺序：split（拆长文件）→ summarize（写卡）→ store（入库）→ retrieve（检索）
-→ tools（给模型的两把钥匙）。build 把前四步串成一条命令。
+→ update（增量写）→ tools（给模型的钥匙）。build 把前四步串成一条命令。
 """

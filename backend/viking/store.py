@@ -79,6 +79,85 @@ def card_id(card: dict) -> str:
     return f"{card.get('kind', 'file')}:{card['uri']}"
 
 
+def upsert_cards(cards: list[dict]) -> int:
+    """把几张卡覆盖写进集合，不动其它卡。
+
+    param: cards - 卡片字典列表，每项含 uri/kind/title/summary
+    做什么的: 单条更新向量库，用于「会话里改了一份文件」这种局部刷新
+    大致流程与解释:
+        1. 用 upsert 而不是 add：card_id 是「类别:URI」，同一份文件永远落在
+           同一个位置上，重复写入只会覆盖，不会长出一条孤儿向量
+        2. 分批与全量重建共用 BATCH_SIZE：一次喂太多会把嵌入模型顶满
+        3. 不删任何东西：某份文件被删掉时它的旧卡会留着，那需要一次
+           全量重建（index_cards）才能清干净，这里不假装能处理
+    return: 写入的卡片数
+    """
+    if not cards:
+        return 0
+    collection = get_collection()
+    written = 0
+    for start in range(0, len(cards), BATCH_SIZE):
+        batch = cards[start : start + BATCH_SIZE]
+        collection.upsert(
+            ids=[card_id(card) for card in batch],
+            documents=[card["summary"] for card in batch],
+            metadatas=[
+                {
+                    "uri": card["uri"],
+                    "kind": card.get("kind", "file"),
+                    "title": card.get("title", ""),
+                }
+                for card in batch
+            ],
+        )
+        written += len(batch)
+    logger.info("卡片已覆盖写入 %d 张", written)
+    return written
+
+
+def upsert_manifest(cards: list[dict], path: Path | None = None) -> int:
+    """把这几张卡同步进 cards.jsonl 清单。
+
+    param: cards - 卡片字典列表
+           path - 清单路径，默认 CARDS_PATH
+    做什么的: 让「下次全量重建」也能看见这几张卡
+    大致流程与解释:
+        1. 清单是重建时的唯一来源。只写向量库不同步清单的话，这次改动
+           能搜到，但某天跑一次 index_cards 就凭空消失了
+        2. 按 card_id 判断是覆盖还是追加：同一位置只留一行
+        3. 先写临时文件再替换：写到一半断电不会留下半份清单
+    return: 清单里现在有多少行
+    """
+    target = path or CARDS_PATH
+    existing: list[dict] = []
+    if target.exists():
+        with target.open("r", encoding="utf-8") as handle:
+            for line in handle:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    existing.append(json.loads(line))
+                except json.JSONDecodeError:
+                    logger.warning("清单里有一行不是合法 JSON，保留原样跳过")
+    position = {card_id(card): index for index, card in enumerate(existing)}
+    for card in cards:
+        key = card_id(card)
+        if key in position:
+            existing[position[key]] = card
+        else:
+            position[key] = len(existing)
+            existing.append(card)
+
+    temporary = target.with_suffix(target.suffix + ".tmp")
+    with temporary.open("w", encoding="utf-8") as handle:
+        for card in existing:
+            handle.write(json.dumps(card, ensure_ascii=False) + "\n")
+    temporary.replace(target)
+    logger.info("卡片清单已同步：%d 行", len(existing))
+    return len(existing)
+
+
 def index_cards(cards: list[dict] | None = None) -> int:
     """清空集合后把卡片全量写进去。
 
