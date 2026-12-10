@@ -399,6 +399,20 @@ MODEL_REASONING_EFFORT = os.getenv("MODEL_REASONING_EFFORT", "")
 # 请求超时时间（秒），避免前端长时间挂起
 REQUEST_TIMEOUT = float(os.getenv("REQUEST_TIMEOUT", "60"))
 
+# ── 微调模型改写（可选出口）─────────────────────────────────────────
+# 开着时，agent 跑完的最终答案再送一遍微调模型（本机 llama-server），用它重说一遍
+# 才给前端；关着就原样输出，数据流一个字都不变。
+# 默认关：本地跑的是 2B 级的小家伙，改出来不一定比原话好，要开由人自己开。
+# 只碰「答案」这一层——思考、工具、落库、上下文全都还是主模型那一份。
+REWRITE_ENABLED = os.getenv("REWRITE_ENABLED", "0") == "1"
+# 这是本机上跑着的那个 server 的 OpenAI 兼容地址，不是云服务。
+REWRITE_BASE_URL = os.getenv("REWRITE_BASE_URL", "http://127.0.0.1:8080/v1")
+REWRITE_MODEL = os.getenv("REWRITE_MODEL", "xiaojingyu-2b")
+REWRITE_API_KEY = os.getenv("REWRITE_API_KEY", "local")
+# 改写自己的超时。比主模型短：它只干「把一段话重说一遍」这一件小事，
+# 卡住就退回原答案，不该拖着整轮等它。
+REWRITE_TIMEOUT = float(os.getenv("REWRITE_TIMEOUT", "20"))
+
 # ── LLM 并发闸（跨会话）─────────────────────────────────────────────
 # 进程内同时进行的 LLM 请求上限，超出者在 backend/llm_gate.py 的队列里排队。
 # 为什么要它：网页 / QQ 桥接 / 心跳 / 压缩共用一个 API key，真正卡人的是服务端的

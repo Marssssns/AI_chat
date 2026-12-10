@@ -2559,6 +2559,14 @@
             }
             break;
           }
+          // 后端开了「微调模型改稿」时才有这一帧：主模型那段话已经被改稿模型重说过了，
+          // 之前流式吐出去的字得全部作废，后面的 message 帧从头开始接。
+          // 没开改稿就永远收不到它，前端行为跟从前一模一样。
+          case "message_reset": {
+            turn.aiText = "";
+            if (turn.answerWrap) turn.answerWrap.innerHTML = "";
+            break;
+          }
           // 子 agent 的事件（task 工具把父的 emitter 包了一层，加 sub_ 前缀转发）。
           // 它们**不是**本轮的思考/答案：绝不能进 turn.aiText、turn.trace 或思考面板——
           // 那些是父 agent 的气泡，混进去就等于把子 agent 的话当成父说的话说给用户听。

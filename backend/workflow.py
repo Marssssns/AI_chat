@@ -117,6 +117,11 @@ from backend.config import (
     RAG_ENABLED,
     RECENT_ROUNDS_KEEP,
     REQUEST_TIMEOUT,
+    REWRITE_API_KEY,
+    REWRITE_BASE_URL,
+    REWRITE_ENABLED,
+    REWRITE_MODEL,
+    REWRITE_TIMEOUT,
     SUB_AGENT_ENABLED,
     TODO_WRITE_ENABLED,
     VIKING_AUTORECALL_ENABLED,
@@ -217,6 +222,17 @@ _llm_compress = ChatOpenAI(
     base_url=BASE_URL,
     timeout=REQUEST_TIMEOUT,
     **_llm_compress_extra,
+)
+
+# 改写客户端：把 agent 的最终答案再送一遍微调模型重说。只在 REWRITE_ENABLED 时用得上，
+# 关着就当它不存在（照样建对象，因为 ChatOpenAI 这里不连网，建着不花钱）。
+# 它连的是本机 llama-server，所以 timeout 用 REWRITE_TIMEOUT（短），api_key 是占位的
+# "local"——那个 server 不验 key，但 OpenAI 客户端要求必须有一个。
+_llm_rewrite = ChatOpenAI(
+    model=REWRITE_MODEL,
+    api_key=REWRITE_API_KEY,
+    base_url=REWRITE_BASE_URL,
+    timeout=REWRITE_TIMEOUT,
 )
 
 # 压缩提示词：要求输出结构化摘要，且明确「只保留结论」——原始工具输出已在
@@ -449,6 +465,40 @@ def _with_answer_note(messages: list, note: str = ANSWER_NOTE) -> list:
     if messages and isinstance(messages[0], SystemMessage):
         return [SystemMessage(content=messages[0].content + note)] + list(messages[1:])
     return [SystemMessage(content=note)] + list(messages)
+
+
+# ── 微调模型改稿（可选出口，默认关）─────────────────────────────────
+# 开着时：主模型把答案写完之后，再让本机那个微调过的小模型把这段话换种说法重写一遍，
+# 重写后的才是最终答案（前端看到的、库里存的都是它）。
+# 关着时：一个字都不改，整条数据流跟从前完全一样。
+REWRITE_SYSTEM_PROMPT = (
+    "你是改稿的编辑。下面会给你「用户说的话」和「已经写好的回复」。\n"
+    "你的活儿只有一件：把这段回复换一种说法重写一遍，只输出重写后的正文。\n"
+    "要求：\n"
+    "1. 意思不能变。数字、文件名、代码、链接、命令一律照抄，不许删也不许改。\n"
+    "2. 长度跟原来差不多，别扩写也别缩写。\n"
+    "3. 只输出正文本身。不要写「好的」「以下是」这类开场白，不要复述用户的问题，"
+    "也不要用任何标题或分隔线把它切成小节。"
+)
+
+
+async def _rewrite_answer(question: str, answer: str) -> str:
+    """把最终答案交给微调模型重说一遍，返回它写出来的正文。
+
+    为什么要 question：只给答案的话，模型会把这段话当成一段没头没尾的独白，
+    容易顺着往下续写（这个 2B 模型本来就有「把对话当续写」的毛病）。
+    带上用户那一句，它至少知道自己在回谁。
+    """
+    messages = [
+        SystemMessage(content=REWRITE_SYSTEM_PROMPT),
+        HumanMessage(content=f"【用户说的话】\n{question}\n\n【已经写好的回复】\n{answer}"),
+    ]
+    resp = await _llm_rewrite.ainvoke(messages)
+    text = _text_of(resp.content).strip()
+    # 改稿模型一个字没吐时退回原答案：空答案落库会让这一轮在刷新后凭空消失
+    # （main.chat_history 跳过 assistant_message 为空的行）。
+    return text or answer
+
 
 
 # ── 正文清洗：剥掉被带偏的过程小节标题 ──────────────────────────────
@@ -1698,6 +1748,32 @@ def make_nodes(tool_node: ToolNode, llm_with_tools, role: str = "main"):
                 len(content) - len(answer),
                 state.get("session_id"),
             )
+
+        # 可选改稿：开着才走。它只改「这一轮最终要说出去的那句话」，其余一概不动。
+        # 三条边界，都是照着这个 2B 模型的毛病定的：
+        #   1. 只认不带工具的那一轮（calls 为空的分支才到这里），带工具的轮次不进
+        #      ai_response，本来就不会被改。
+        #   2. 失败就当没开：连不上/超时/报错一律退回主模型原话。改写是锦上添花，
+        #      不能因为它把一整轮对话搞没。
+        #   3. 文本没变化就不发事件（白推一段一模一样的字，前端会闪一下）。
+        if REWRITE_ENABLED and answer.strip():
+            try:
+                rewritten = await _rewrite_answer(state.get("user_message", ""), answer)
+            except Exception as exc:
+                logger.warning(
+                    "改稿失败，沿用主模型原话 session=%s: %s",
+                    state.get("session_id"),
+                    exc,
+                )
+            else:
+                if rewritten and rewritten != answer:
+                    # 先把前端气泡里那段主模型原文抹掉，再推改稿后的文本：
+                    # 前端 message 事件是累加语义，不重置就会变成两段话接在一起。
+                    if emit is not _noop:
+                        await emit("message_reset", {})
+                        await emit("message", {"text": rewritten})
+                    answer = rewritten
+
         updates["ai_response"] = answer
         return updates
 
