@@ -741,6 +741,8 @@
     <div class="sidebar-bottom">
       <a href="/plan" class="memory-link" title="年/月/周/日计划管理">计划</a>
       <a href="/memory" class="memory-link" title="保存长期记忆">记忆库</a>
+      <!-- 「回放」入口默认隐藏：只有后端 /features 回报 trace_replay=true 才显示（见 initFeatureLinks）。 -->
+      <a href="/replay" class="memory-link" id="linkReplay" title="回放一轮历史的过程" hidden>回放</a>
     </div>
   </aside>
 
@@ -2629,7 +2631,9 @@
         finalizeTurn(data);
       }
 
-      // 删除审批卡：把 interrupt 的 payload（文件路径 + 删除理由）摆出来，给两个选项。
+      // 人工审批卡：把 interrupt 的 payload 摆出来，给两个选项。
+      // 两种来源共用这张卡：delete_file 的删除确认（file_path + 理由），
+      // 以及开启 TOOL_APPROVAL_ENABLED 后的写类工具确认（target + 内容预览）。
       // 「不同意」不直接提交，而是先展开理由输入框（理由会转告给模型）。
       function renderApprovalCard(d) {
         ensureBubble();
@@ -2645,27 +2649,35 @@
 
         const title = document.createElement("div");
         title.className = "approval-title";
-        title.textContent = "⚠ 芳乃想删除一个文件，需要你确认";
+        // 两种 payload：delete_file 的是老形状（query + file_path，没有 tool 字段），
+        // 写类工具的人工确认（TOOL_APPROVAL_ENABLED=1）带 tool / label / target / preview。
+        // 按有没有 tool 字段分叉，老卡片的文案与按钮一个字不动。
+        const isDelete = !d.tool;
+        title.textContent = isDelete
+          ? "⚠ 芳乃想删除一个文件，需要你确认"
+          : `⚠ 芳乃想${d.label || d.tool || "执行一个操作"}，需要你确认`;
 
         const pathLabel = document.createElement("div");
         pathLabel.className = "approval-label";
-        pathLabel.textContent = "文件";
+        pathLabel.textContent = isDelete ? "文件" : "目标";
         const pathEl = document.createElement("div");
         pathEl.className = "approval-path";
-        pathEl.textContent = d.file_path || "（未提供路径）";
+        pathEl.textContent = isDelete ? (d.file_path || "（未提供路径）") : (d.target || "（未提供目标）");
 
         const reasonLabel = document.createElement("div");
         reasonLabel.className = "approval-label";
-        reasonLabel.textContent = "理由";
+        reasonLabel.textContent = isDelete ? "理由" : "内容预览";
         const reasonEl = document.createElement("div");
         reasonEl.className = "approval-reason";
-        reasonEl.textContent = d.query || "（未说明）";
+        reasonEl.textContent = isDelete
+          ? (d.query || "（未说明）")
+          : (d.preview || d.query || "（没有可预览的正文）");
 
         const actions = document.createElement("div");
         actions.className = "edit-actions approval-actions";
         const okBtn = document.createElement("button");
         okBtn.className = "edit-save";
-        okBtn.textContent = "同意删除";
+        okBtn.textContent = isDelete ? "同意删除" : "同意";
         const noBtn = document.createElement("button");
         noBtn.className = "edit-cancel";
         noBtn.textContent = "不同意";
@@ -2845,7 +2857,22 @@
     document.getElementById("btnExpandSidebar").addEventListener("click", () => setSidebarCollapsed(false));
     try { setSidebarCollapsed(localStorage.getItem(COLLAPSE_KEY) === "1"); } catch (e) { /* 静默忽略 */ }
 
+    // ── 可选入口：按后端开关决定显不显示 ──
+    // 「回放」链接默认藏在 HTML 里（hidden），只有 /features 明确说 trace_replay=1 才放出来。
+    // 请求失败就当关了：宁可暂时少一个入口，也别让人点进一个 404。
+    async function initFeatureLinks() {
+      try {
+        const resp = await fetch(API_BASE_URL + "/features");
+        if (!resp.ok) return;
+        const flags = await resp.json();
+        if (flags && flags.trace_replay) {
+          document.getElementById("linkReplay").hidden = false;
+        }
+      } catch (e) { /* 静默忽略：入口保持隐藏 */ }
+    }
+
     initSessions();
+    initFeatureLinks();
   </script>
 </body>
 </html>

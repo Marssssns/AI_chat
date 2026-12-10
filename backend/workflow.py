@@ -124,6 +124,7 @@ from backend.config import (
     REWRITE_TIMEOUT,
     SUB_AGENT_ENABLED,
     TODO_WRITE_ENABLED,
+    TOOL_APPROVAL_ENABLED,
     VIKING_AUTORECALL_ENABLED,
     WRITE_OUTPUT_DIR,
     WRITE_TRACE_CONTENT_CAP,
@@ -158,6 +159,7 @@ from backend.rag.file_tools import (
 )
 from backend.rag.tools import retrieve_memory
 from backend.session_tools import list_conversations, recall_gist, recall_recent
+from backend.tool_approval import maybe_wrap
 from backend.viking.tools import VIKING_TOOLS, VIKING_WRITE_TOOL
 from backend.web_tools import fetch_rendered_full, fetch_rendered_preview
 
@@ -2830,10 +2832,12 @@ async def build_workflow():
         # 只有隐藏写入器注入成功才绑定写工具：绑定一个必然报错的工具会白烧一轮
         # 工具调用，还容易被模型当成「已经写好了」。
         if await _load_write_tools():
-            tools += [write_file]
+            # 写盘前是否先弹一张确认卡由 TOOL_APPROVAL_ENABLED 决定（见 backend/tool_approval）。
+            # 开关关着时 maybe_wrap 原样返回，绑上去的还是模块里那个实例，行为一字不变。
+            tools += [maybe_wrap(write_file)]
             # append_file 要先读回原文才能拼接，读工具没就绪就别绑（同上的理由）
             if is_mcp_read_ready():
-                tools += [append_file]
+                tools += [maybe_wrap(append_file)]
             else:
                 logger.info("MCP 读取未就绪，本次不绑定 append_file（它需要读回原文）")
     else:
@@ -2871,13 +2875,24 @@ async def build_workflow():
     tools += VIKING_TOOLS
 
     # 写入工具单列：它真会改资料库，只给主对话（名字已进 _PARENT_ONLY_TOOL_NAMES，
-    # 下面扣子工具表时会自动滤掉）。
-    tools += [VIKING_WRITE_TOOL]
+    # 下面扣子工具表时会自动滤掉）。确认包装同 write_file，由开关决定。
+    tools += [maybe_wrap(VIKING_WRITE_TOOL)]
 
     # 子工具表必须在这里、**在 todo_write 与 task 进父表之前**扣出来——此刻它天然不含
     # 这两个，不用再写一遍「扣掉谁」的名单。父专属的按名字扣（见 _PARENT_ONLY_TOOL_NAMES）。
+    #
+    # 开了写工具人工确认（TOOL_APPROVAL_ENABLED=1）时，write_file / append_file 也要一起
+    # 留在父手里：子图**不挂 checkpointer**（见 _build_sub_graph 的说明），里面出现
+    # interrupt() 会直接报错——与 delete_file 被排除出子图是同一条硬约束，不是新机制。
+    sub_parent_only = _PARENT_ONLY_TOOL_NAMES
+    if TOOL_APPROVAL_ENABLED:
+        sub_parent_only = sub_parent_only | {WRITE_FILE_TOOL_NAME, APPEND_FILE_TOOL_NAME}
+        logger.info(
+            "写工具人工确认已开启（TOOL_APPROVAL_ENABLED=1）：write_file / append_file "
+            "只绑给父 agent，子 agent 本次不持有写工具"
+        )
     sub_tools = (
-        [t for t in tools if t.name not in _PARENT_ONLY_TOOL_NAMES]
+        [t for t in tools if t.name not in sub_parent_only]
         if SUB_AGENT_ENABLED
         else None
     )

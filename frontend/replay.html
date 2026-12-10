@@ -1,0 +1,551 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>过程回放 · 芳乃</title>
+  <!-- 第三方库与聊天页同一套本地 vendor：离线可用，不依赖任何 CDN -->
+  <link rel="stylesheet" href="/vendor/github.min.css">
+  <script src="/vendor/marked.min.js"></script>
+  <script src="/vendor/purify.min.js"></script>
+  <script src="/vendor/highlight.min.js"></script>
+  <script src="/vendor/languages/python.min.js"></script>
+  <script src="/vendor/languages/javascript.min.js"></script>
+  <script src="/vendor/languages/json.min.js"></script>
+  <script src="/vendor/languages/bash.min.js"></script>
+  <style>
+    :root {
+      --bg-top: #FDF7E9;
+      --bg-bottom: #F7EBD4;
+      --accent: #C9822E;
+      --accent-soft: #E9D3B0;
+      --text: #43392C;
+      --text-muted: #988972;
+      --border: #E7D9BC;
+      --card-ai: #F1E5C9;
+      --shadow: 0 1px 2px rgba(120, 90, 40, .08), 0 2px 8px rgba(120, 90, 40, .06);
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body { height: 100%; }
+
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+                   "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      color: var(--text);
+      background: linear-gradient(180deg, var(--bg-top), var(--bg-bottom));
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+
+    header {
+      flex-shrink: 0;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 12px 24px;
+      background: rgba(255, 252, 244, .72);
+      backdrop-filter: blur(8px);
+      border-bottom: 1px solid var(--border);
+    }
+    .avatar {
+      width: 36px; height: 36px;
+      border-radius: 50%;
+      background: var(--accent);
+      color: #fff;
+      display: grid; place-items: center;
+      font-size: 18px;
+    }
+    .title { font-size: 16px; font-weight: 600; }
+    .subtitle { font-size: 12px; color: var(--text-muted); }
+    .back-link {
+      margin-left: auto;
+      color: var(--accent);
+      font-size: 14px;
+      text-decoration: none;
+      padding: 6px 12px;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      transition: background .2s ease, border-color .2s ease;
+    }
+    .back-link:hover { background: var(--accent-soft); border-color: var(--accent); }
+
+    /* 工具条：选会话 / 选轮次 + 播放控制。窄屏会自动换行，不做响应式断点。 */
+    .toolbar {
+      flex-shrink: 0;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      padding: 12px 24px;
+      border-bottom: 1px solid var(--border);
+      background: rgba(255, 252, 244, .5);
+    }
+    .toolbar select {
+      font: inherit;
+      font-size: 13px;
+      color: var(--text);
+      background: #FFFDF7;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 6px 10px;
+      max-width: 320px;
+    }
+    .toolbar button {
+      font: inherit;
+      font-size: 13px;
+      color: var(--text);
+      background: #FFFDF7;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 6px 12px;
+      cursor: pointer;
+      transition: background .2s ease, border-color .2s ease;
+    }
+    .toolbar button:hover:not(:disabled) { background: var(--accent-soft); border-color: var(--accent); }
+    .toolbar button:disabled { opacity: .45; cursor: default; }
+    .toolbar .spacer { flex: 1; }
+    .progress { font-size: 12px; color: var(--text-muted); }
+
+    main {
+      flex: 1;
+      overflow-y: auto;
+      padding: 24px 16px 32px;
+    }
+    .flow {
+      max-width: 860px;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    /* 用户提问：灰底小卡，和聊天页的气泡区分开——回放里它不是主角 */
+    .user-turn {
+      align-self: flex-end;
+      max-width: 80%;
+      background: #FFFFFF;
+      border: 1px solid var(--border);
+      border-radius: 14px 14px 4px 14px;
+      padding: 10px 14px;
+      font-size: 14px;
+      white-space: pre-wrap;
+      word-break: break-word;
+      box-shadow: var(--shadow);
+    }
+
+    .answer {
+      background: var(--card-ai);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 14px 16px;
+      font-size: 14px;
+      line-height: 1.7;
+      box-shadow: var(--shadow);
+      word-break: break-word;
+    }
+    .answer.md :where(p, ul, ol, blockquote, table) { margin: 0 0 .8em; }
+    .answer.md :where(h1, h2, h3) { margin: .6em 0 .4em; font-size: 1.05em; }
+    .answer.md pre { overflow-x: auto; }
+    .answer-title { font-size: 12px; color: var(--text-muted); margin-bottom: 8px; }
+
+    /* 思考面板默认折叠——回放时由「播放」帮用户点开，重演的是当时的过程 */
+    .think-panel {
+      border: 1px dashed var(--border);
+      border-radius: 12px;
+      padding: 8px 12px;
+      background: rgba(255, 253, 247, .6);
+    }
+    .think-panel summary { font-size: 13px; color: var(--text-muted); cursor: pointer; }
+    .think-panel[open] summary { margin-bottom: 6px; }
+    .think-body {
+      font-size: 13px;
+      color: var(--text-muted);
+      line-height: 1.7;
+      white-space: pre-wrap;
+      word-break: break-word;
+      max-height: 380px;
+      overflow-y: auto;
+      padding-left: 8px;
+      border-left: 2px solid var(--border);
+    }
+
+    /* 工具卡：与聊天页同构——标题 / 参数 / 结果三段 */
+    .tool-card {
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      background: #FFFDF7;
+      padding: 10px 12px;
+      box-shadow: var(--shadow);
+    }
+    .tool-title { font-size: 14px; font-weight: 600; margin-bottom: 6px; }
+    .tool-label { font-size: 12px; color: var(--text-muted); margin: 6px 0 2px; }
+    .tool-card pre {
+      font-size: 12px;
+      line-height: 1.55;
+      background: #FBF6EC;
+      border-radius: 8px;
+      padding: 8px 10px;
+      max-height: 260px;
+      overflow: auto;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .tool-card pre:empty { display: none; }
+
+    .empty {
+      text-align: center;
+      color: var(--text-muted);
+      font-size: 14px;
+      padding: 48px 16px;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="avatar">🎞️</div>
+    <div>
+      <div class="title">过程回放</div>
+      <div class="subtitle">选一轮历史对话，把它当时的思考、工具调用与结果逐条重演</div>
+    </div>
+    <a href="/" class="back-link">← 返回聊天</a>
+  </header>
+
+  <div class="toolbar">
+    <select id="sessionSelect" title="选择会话"></select>
+    <select id="turnSelect" title="选择这一轮对话"></select>
+    <button id="btnPlay" disabled>▶ 播放</button>
+    <button id="btnStep" disabled>单步</button>
+    <button id="btnReset" disabled>重置</button>
+    <select id="speedSelect" title="每步之间的间隔">
+      <option value="2400">慢速</option>
+      <option value="1200" selected>中速</option>
+      <option value="600">快速</option>
+    </select>
+    <span class="spacer"></span>
+    <span class="progress" id="progress">—</span>
+  </div>
+
+  <main>
+    <div class="flow" id="flow">
+      <div class="empty" id="empty">正在加载…</div>
+    </div>
+  </main>
+
+  <script>
+    const API_BASE_URL = "http://127.0.0.1:8000";
+
+    // 回放状态：steps 是这一轮被摊平后的「一步一件事」列表，cursor 是已演到第几步。
+    // 为什么不直接用 trace：答案正文（assistant_message）不在 trace 里，而用户最想看
+    // 的过程终点正是它；把它补成最后一步，回放才能从头到尾演完。
+    let sessions = [];
+    let turns = [];
+    let steps = [];
+    let cursor = 0;
+    let timer = null;
+
+    const flowEl = document.getElementById("flow");
+    const sessionSelect = document.getElementById("sessionSelect");
+    const turnSelect = document.getElementById("turnSelect");
+    const btnPlay = document.getElementById("btnPlay");
+    const btnStep = document.getElementById("btnStep");
+    const btnReset = document.getElementById("btnReset");
+    const progressEl = document.getElementById("progress");
+
+    if (window.marked) marked.use({ breaks: true });
+
+    // 与聊天页同一套渲染：marked → DOMPurify → hljs。回放页不放链接点击风险，
+    // 所以 DOMPurify 照旧开着——历史消息也可能是模型抄回来的脏 HTML。
+    function renderMarkdownInto(el, mdText) {
+      let html = mdText || "";
+      if (window.marked) html = marked.parse(html);
+      if (window.DOMPurify) html = DOMPurify.sanitize(html);
+      el.innerHTML = html;
+      if (window.hljs) {
+        el.querySelectorAll("pre code").forEach((b) => {
+          try { hljs.highlightElement(b); } catch (e) { /* 个别语法失败不影响渲染 */ }
+        });
+      }
+    }
+
+    // 把参数里的长字符串压短：模型调用 write_file 时参数里可能带着整篇正文，
+    // 原样铺开会把一张工具卡撑成几屏——那是「看回放」最不想看到的东西。
+    function compactArgs(args) {
+      if (!args || typeof args !== "object") return args;
+      const out = {};
+      for (const [k, v] of Object.entries(args)) {
+        if (typeof v === "string" && v.length > 400) {
+          out[k] = v.slice(0, 400) + `…（共 ${v.length} 字）`;
+        } else {
+          out[k] = v;
+        }
+      }
+      return out;
+    }
+
+    // 工具结果同理：read_file_full 一次可能返回几万字，回放页只演「当时拿到了什么」，
+    // 截到 4000 字并注明总长；真要全文那是文件本身的事，不是回放页要承担的。
+    function compactResult(text) {
+      const s = String(text == null ? "" : text);
+      if (s.length <= 4000) return s;
+      return s.slice(0, 4000) + `\n…（共 ${s.length} 字，已截断）`;
+    }
+
+    function buildSteps(turn) {
+      const trace = Array.isArray(turn.process_trace) ? turn.process_trace : [];
+      const list = [];
+      for (const e of trace) {
+        if (!e || typeof e !== "object") continue;
+        const kind = e.kind;
+        if (kind === "reasoning" && e.text) list.push({ kind, text: e.text });
+        else if (kind === "think_text" && e.text) list.push({ kind, text: e.text });
+        else if (kind === "tool_call") list.push({ kind, name: e.name, args: e.arguments, id: e.id });
+        else if (kind === "tool_result") list.push({ kind, id: e.tool_call_id, name: e.name, text: e.full_text || e.output || "", sub: e.sub_session_id });
+      }
+      if ((turn.assistant_message || "").trim()) {
+        list.push({ kind: "answer", text: turn.assistant_message });
+      }
+      return list;
+    }
+
+    // 回放时新建 DOM 的登记表：tool_call 与 tool_result 只能按 id 配对（同轮并行时
+    // trace 是 [callA, callB, resultA, resultB]，按到达顺序配会把结果填到错的卡上）。
+    // 老数据没有 id 时才退回 FIFO——与聊天页 appendTraceToFlow 同一条规则。
+    let byId = new Map();
+    let noId = [];
+    let openBody = null;
+    let panelCount = 0;
+
+    function resetCanvas() {
+      flowEl.innerHTML = "";
+      byId = new Map();
+      noId = [];
+      openBody = null;
+      panelCount = 0;
+      const current = turns[Number(turnSelect.value)] || null;
+      if (current && current.user_message) {
+        const bubble = document.createElement("div");
+        bubble.className = "user-turn";
+        bubble.textContent = current.user_message;
+        flowEl.appendChild(bubble);
+      }
+    }
+
+    function buildToolCard(name, args) {
+      const card = document.createElement("div");
+      card.className = "tool-card";
+      const title = document.createElement("div");
+      title.className = "tool-title";
+      title.textContent = "🔧 " + (name || "工具");
+      const argsLabel = document.createElement("div");
+      argsLabel.className = "tool-label";
+      argsLabel.textContent = "参数";
+      const argsEl = document.createElement("pre");
+      argsEl.textContent = JSON.stringify(compactArgs(args || {}), null, 2);
+      const resLabel = document.createElement("div");
+      resLabel.className = "tool-label";
+      resLabel.textContent = "结果";
+      const res = document.createElement("pre");
+      res.textContent = "等待执行…";
+      card.appendChild(title);
+      card.appendChild(argsLabel);
+      card.appendChild(argsEl);
+      card.appendChild(resLabel);
+      card.appendChild(res);
+      return { card, res };
+    }
+
+    // 演一步。返回 false 表示已经演完（调用方据此停表）。
+    function applyStep(step) {
+      if (step.kind === "reasoning") {
+        if (!openBody) {
+          panelCount += 1;
+          const panel = document.createElement("details");
+          panel.className = "think-panel";
+          panel.open = true;                 // 回放时默认展开：正在演的那段就是给人看的
+          const summary = document.createElement("summary");
+          summary.textContent = panelCount === 1 ? "深度思考" : `深度思考（第 ${panelCount} 段）`;
+          openBody = document.createElement("div");
+          openBody.className = "think-body";
+          panel.appendChild(summary);
+          panel.appendChild(openBody);
+          flowEl.appendChild(panel);
+        }
+        openBody.textContent += step.text;
+      } else if (step.kind === "think_text") {
+        openBody = null;
+        const md = document.createElement("div");
+        md.className = "answer md";
+        renderMarkdownInto(md, step.text);
+        flowEl.appendChild(md);
+      } else if (step.kind === "tool_call") {
+        openBody = null;
+        const { card, res } = buildToolCard(step.name, step.args);
+        flowEl.appendChild(card);
+        const slot = { res };
+        if (step.id) byId.set(step.id, slot); else noId.push(slot);
+      } else if (step.kind === "tool_result") {
+        openBody = null;
+        // 结果落在哪张卡：先按 id 找；老数据没 id 才队列取最早一张。
+        // 找不到也照样把结果摆出来——丢了比多一块更让人困惑。
+        const slot = (step.id ? byId.get(step.id) : null) || noId.shift() || null;
+        if (slot) slot.res.textContent = compactResult(step.text);
+        else {
+          const card = document.createElement("div");
+          card.className = "tool-card";
+          const title = document.createElement("div");
+          title.className = "tool-title";
+          title.textContent = "🔧 " + (step.name || "工具") + "（无对应调用）";
+          const res = document.createElement("pre");
+          res.textContent = compactResult(step.text);
+          card.appendChild(title);
+          card.appendChild(res);
+          flowEl.appendChild(card);
+        }
+      } else if (step.kind === "answer") {
+        openBody = null;
+        const wrap = document.createElement("div");
+        wrap.className = "answer md";
+        const label = document.createElement("div");
+        label.className = "answer-title";
+        label.textContent = "最终回答";
+        wrap.appendChild(label);
+        const body = document.createElement("div");
+        renderMarkdownInto(body, step.text);
+        wrap.appendChild(body);
+        flowEl.appendChild(wrap);
+      }
+      return true;
+    }
+
+    function updateProgress() {
+      progressEl.textContent = steps.length
+        ? `已演 ${cursor} / ${steps.length} 步`
+        : "—";
+      btnPlay.disabled = !steps.length;
+      btnStep.disabled = !steps.length;
+      btnReset.disabled = !steps.length;
+    }
+
+    function scrollToBottom() {
+      const main = flowEl.parentElement;
+      main.scrollTop = main.scrollHeight;
+    }
+
+    function stepOnce() {
+      if (cursor >= steps.length) return false;
+      applyStep(steps[cursor]);
+      cursor += 1;
+      updateProgress();
+      scrollToBottom();
+      return true;
+    }
+
+    function stopTimer() {
+      if (timer) { clearInterval(timer); timer = null; }
+      btnPlay.textContent = cursor >= steps.length && steps.length ? "↺ 重播" : "▶ 播放";
+    }
+
+    function play() {
+      if (!steps.length) return;
+      if (cursor >= steps.length) resetReplay();   // 演完了再点 = 从头重播
+      if (timer) { stopTimer(); return; }          // 再点一次 = 暂停
+      btnPlay.textContent = "⏸ 暂停";
+      const tick = () => { if (!stepOnce()) stopTimer(); };
+      tick();
+      if (cursor >= steps.length) { stopTimer(); return; }
+      const delay = Number(document.getElementById("speedSelect")?.value || 1200);
+      timer = setInterval(tick, delay);
+    }
+
+    function resetReplay() {
+      stopTimer();
+      cursor = 0;
+      resetCanvas();
+      updateProgress();
+      btnPlay.textContent = "▶ 播放";
+    }
+
+    function loadSteps() {
+      const turn = turns[Number(turnSelect.value)] || null;
+      steps = turn ? buildSteps(turn) : [];
+      resetReplay();
+      if (!steps.length) {
+        const tip = document.createElement("div");
+        tip.className = "empty";
+        tip.textContent = turn ? "这一轮没有留下过程记录（老数据只有问答正文）" : "选一轮对话开始回放";
+        flowEl.appendChild(tip);
+      }
+      updateProgress();
+    }
+
+    async function loadHistory(sid) {
+      turnSelect.innerHTML = "";
+      turns = [];
+      steps = [];
+      flowEl.innerHTML = '<div class="empty">正在加载这一轮的记录…</div>';
+      try {
+        const resp = await fetch(API_BASE_URL + "/history?limit=50&session_id=" + encodeURIComponent(sid));
+        if (!resp.ok) throw new Error("HTTP " + resp.status);
+        turns = await resp.json();
+      } catch (e) {
+        flowEl.innerHTML = '<div class="empty">读不到这一轮的历史：' + String(e.message || e) + "</div>";
+        updateProgress();
+        return;
+      }
+      if (!turns.length) {
+        flowEl.innerHTML = '<div class="empty">这个会话还没有历史记录</div>';
+        updateProgress();
+        return;
+      }
+      // 倒序给人看：最近的一轮排在最上面，符合「我想回放刚才那轮」的直觉。
+      turns.slice().reverse().forEach((t, idx) => {
+        const opt = document.createElement("option");
+        const first = (t.user_message || "").replace(/\s+/g, " ").slice(0, 40);
+        opt.textContent = `第 ${turns.length - idx} 轮 · ${first || "（无提问）"}`;
+        opt.value = String(turns.length - 1 - idx);
+        turnSelect.appendChild(opt);
+      });
+      turnSelect.selectedIndex = 0;
+      turnSelect.dataset.ready = "1";
+      // 首轮=最新的那轮：默认就已经选中它
+      loadSteps();
+    }
+
+    async function loadSessions() {
+      try {
+        const resp = await fetch(API_BASE_URL + "/sessions");
+        if (!resp.ok) throw new Error("HTTP " + resp.status);
+        sessions = await resp.json();
+      } catch (e) {
+        sessionSelect.innerHTML = '<option value="">读不到会话列表</option>';
+        return;
+      }
+      sessionSelect.innerHTML = "";
+      if (!sessions.length) {
+        sessionSelect.innerHTML = '<option value="">（没有会话）</option>';
+        return;
+      }
+      sessions.forEach((s) => {
+        const opt = document.createElement("option");
+        opt.value = s.session_id;
+        opt.textContent = `${s.title || s.session_id}（${s.turn_count ?? 0} 轮）`;
+        sessionSelect.appendChild(opt);
+      });
+      loadHistory(sessions[0].session_id);
+    }
+
+    sessionSelect.addEventListener("change", () => loadHistory(sessionSelect.value));
+    turnSelect.addEventListener("change", () => { if (turnSelect.dataset.ready) loadSteps(); });
+    btnPlay.addEventListener("click", play);
+    btnStep.addEventListener("click", () => {
+      if (timer) stopTimer();
+      if (!stepOnce()) stopTimer();
+    });
+    btnReset.addEventListener("click", resetReplay);
+
+    loadSessions();
+  </script>
+</body>
+</html>

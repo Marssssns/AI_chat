@@ -626,6 +626,23 @@ MAX_TOOL_ROUNDS = int(os.getenv("MAX_TOOL_ROUNDS", "10"))
 TODO_WRITE_ENABLED = os.getenv("TODO_WRITE_ENABLED", "1") == "1"
 SUB_AGENT_ENABLED = os.getenv("SUB_AGENT_ENABLED", "1") == "1"
 
+# ── 写类工具的人工确认（默认关）────────────────────────────────────
+# 打开后，会改磁盘 / 改资料库的三个写工具（write_file / append_file / viking_write）
+# 调用前先在工具内部 interrupt() 挂起，由前端弹一张确认卡；用户点同意才真的执行，
+# 答复走 /answer 续跑（和 delete_file 现成的确认链同一条路）。
+# 默认关（"0"）：这些工具仍是原对象，调用即执行，与不开关时完全一致。
+# 打开后有两个连带后果，都是这条确认链的硬前提：
+#   1. 这三个工具不能再绑给子 agent——子图**不挂 checkpointer**（见 workflow._build_sub_graph），
+#      里面出现 interrupt() 会直接报错。与 delete_file 被排除出子图是同一条理由。
+#   2. 心跳执行层要同样排除它们——无人值守时没人点同意，interrupt() 一样会炸。
+TOOL_APPROVAL_ENABLED = os.getenv("TOOL_APPROVAL_ENABLED", "0") == "1"
+
+# ── trace 回放页（默认关）──────────────────────────────────────────
+# 打开后 /replay 可访问（选一轮历史，把这一轮的思考 / 工具调用 / 结果逐条重演），
+# 聊天页侧边栏底部也会多一个「回放」入口（入口由 /features 按这个开关下发）。
+# 默认关：/replay 直接 404，侧边栏不出现入口，前端其余行为一字不变。
+TRACE_REPLAY_ENABLED = os.getenv("TRACE_REPLAY_ENABLED", "0") == "1"
+
 # ── 跨轮上下文回带限长 ────────────────────────────────────────────
 # prepare_context 逐轮重建历史时按原生消息还原（见 workflow._native_turn）：
 # reasonings 挂 reasoning_content、工具轨迹还原成 assistant(tool_calls)+tool 消息。

@@ -29,6 +29,8 @@ from backend.config import (
     LONG_TERM_MAX_LEN,
     RAG_CLEANUP_DAYS,
     RAG_ENABLED,
+    TOOL_APPROVAL_ENABLED,
+    TRACE_REPLAY_ENABLED,
     VIKING_AUTORECALL_ENABLED,
 )
 from backend.database import (
@@ -1063,6 +1065,35 @@ FRONTEND_PLAN = Path(__file__).resolve().parent.parent / "frontend" / "plan.html
 def plan_page():
     """在浏览器访问 /plan 时，返回计划管理页面（MVP：纯前端 + localStorage）。"""
     return FileResponse(FRONTEND_PLAN)
+
+
+# ── 前端静态页面路径（backend/../frontend/replay.html）──────────────
+FRONTEND_REPLAY = Path(__file__).resolve().parent.parent / "frontend" / "replay.html"
+
+
+@app.get("/replay")
+def replay_page():
+    """trace 回放页：选一轮历史，把那一轮的思考 / 工具调用 / 结果逐条重演。
+
+    默认关（TRACE_REPLAY_ENABLED=0）：直接 404，聊天页也不会出现入口（见 /features）。
+    开关是装配期的环境变量，改完要重启服务才生效——与其它 *_ENABLED 开关同口径。
+    """
+    if not TRACE_REPLAY_ENABLED:
+        raise HTTPException(status_code=404, detail="trace 回放未开启（TRACE_REPLAY_ENABLED=0）")
+    return FileResponse(FRONTEND_REPLAY)
+
+
+@app.get("/features")
+def features() -> dict:
+    """给前端看的开关清单：哪些可选入口该显示。
+
+    只暴露「要不要显示按钮」这一层信息，不放任何配置细节——前端拿它决定侧边栏底部
+    要不要多一个「回放」入口，仅此而已。
+    """
+    return {
+        "tool_approval": TOOL_APPROVAL_ENABLED,
+        "trace_replay": TRACE_REPLAY_ENABLED,
+    }
 
 
 class MemoryStoreRequest(BaseModel):

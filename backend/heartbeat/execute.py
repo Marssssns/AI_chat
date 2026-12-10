@@ -3,9 +3,10 @@
 和主图的关系：
   - 工具实例**复用**主图那一批（同一个 MCP 会话、同一个 StructuredTool 对象），
     但**另编译一张图**——独立 state、不读历史、不落 conversation_history。
-  - 少两样工具：`delete_file`（内部 interrupt()，无人值守时没人点确认）、
+  - 少几样工具：`delete_file`（内部 interrupt()，无人值守时没人点确认）、
     `task`（它的 `_TASK_LOCK` 是 workflow.py:1702 的模块级全局锁，心跳拿住会卡住
-    主人的正常对话）。
+    主人的正常对话）；开了 TOOL_APPROVAL_ENABLED 时，`write_file` / `append_file`
+    也一并排除（同样没人点确认，且这张图没有 checkpointer）。
   - 多一样工具：`heartbeat_notify`，只入队不发送。
 """
 
@@ -21,6 +22,7 @@ from langchain_core.tools import tool
 from langgraph.graph import END, StateGraph
 from langgraph.prebuilt import ToolNode
 
+from backend.config import TOOL_APPROVAL_ENABLED
 from backend.heartbeat import config as hb_config
 from backend.heartbeat import store
 from backend.llm_gate import llm_slot
@@ -39,6 +41,11 @@ def _brief(value, limit: int) -> str:
 # viking_write 也在里面：它每次写入要重算三张卡、花十几秒，而心跳一轮本身有
 # 总超时；更要紧的是没人值守，写坏了没人当场看见。
 EXCLUDED_TOOLS = {"delete_file", "task", "viking_write"}
+# 开了写工具人工确认（TOOL_APPROVAL_ENABLED=1）时，两个写文件工具也不能进心跳：
+# 心跳是无人值守的一轮，没有人能点「同意」，而 interrupt() 在这张没挂 checkpointer 的
+# 图上会直接报错——不排除的话，执行层一调写工具就整轮炸掉。
+if TOOL_APPROVAL_ENABLED:
+    EXCLUDED_TOOLS |= {"write_file", "append_file"}
 
 EXEC_SYSTEM = """你是芳乃的后台执行进程。现在没有人在看着屏幕，你在替主人处理一件他已经授权你自动处理的事。
 
