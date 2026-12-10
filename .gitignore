@@ -100,5 +100,3 @@ vendor/open-websearch/node_modules/
 /AstrBot/AstrBot/data/plugins/*
 !/AstrBot/AstrBot/data/plugins/fangnai_qq/
 
-# 评测题库的旧版本（正式版是 ragas_questions.jsonl）
-eval/*.bak.jsonl
