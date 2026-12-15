@@ -5,7 +5,7 @@
     但**另编译一张图**——独立 state、不读历史、不落 conversation_history。
   - 少几样工具：`delete_file`（内部 interrupt()，无人值守时没人点确认）、
     `task`（它的 `_TASK_LOCK` 是 workflow.py:1702 的模块级全局锁，心跳拿住会卡住
-    主人的正常对话）；开了 TOOL_APPROVAL_ENABLED 时，`write_file` / `append_file`
+    主人的正常对话）；开了 TOOL_APPROVAL_ENABLED 时，`write_file` / `edit_file`
     也一并排除（同样没人点确认，且这张图没有 checkpointer）。
   - 多一样工具：`heartbeat_notify`，只入队不发送。
 """
@@ -45,7 +45,7 @@ EXCLUDED_TOOLS = {"delete_file", "task", "viking_write"}
 # 心跳是无人值守的一轮，没有人能点「同意」，而 interrupt() 在这张没挂 checkpointer 的
 # 图上会直接报错——不排除的话，执行层一调写工具就整轮炸掉。
 if TOOL_APPROVAL_ENABLED:
-    EXCLUDED_TOOLS |= {"write_file", "append_file"}
+    EXCLUDED_TOOLS |= {"write_file", "edit_file"}
 
 EXEC_SYSTEM = """你是芳乃的后台执行进程。现在没有人在看着屏幕，你在替主人处理一件他已经授权你自动处理的事。
 
@@ -66,7 +66,8 @@ EXEC_SYSTEM = """你是芳乃的后台执行进程。现在没有人在看着屏
    所以那里写清楚“要传达什么事实”，具体的措辞之后会由你自己用主人熟悉的语气重新组织。
 5. 如果查下来发现这件事不值得打扰主人（已经做完了、或者判断有误），
    直接说明原因然后结束，不要调 heartbeat_notify。
-6. 写文件只能写进 write_file 允许的那个输出目录（工具会告诉你路径），一次最多写两个。
+6. 写文件只能写进工具允许的那个输出目录（工具会告诉你路径）：新建用 write_file，
+   改已有文件用 edit_file，一次最多写两个。
    绝不尝试删除任何东西。
 7. 最后用一小段话总结你做了什么，这段会进运行记录，不会发给主人。"""
 

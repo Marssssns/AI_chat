@@ -94,11 +94,14 @@ from backend.config import (
     HISTORY_TOOL_RESULT_CAP,
     MCP_FILE_READER_ENABLED,
     MCP_FILE_READER_MODULE,
+    MCP_FILESYSTEM_EDIT_ENABLED,
     MCP_MARKDOWN_WRITER_ENABLED,
     MCP_OFFICIAL_SERVERS_ENABLED,
     MCP_SERVERS_DIR,
     MCP_TIME_LOCAL_TIMEZONE,
     MARKDOWN_WRITER_BIN,
+    FILESYSTEM_EDIT_NODE_BIN,
+    FILESYSTEM_EDIT_SERVER_ENTRY,
     MCP_WEB_SEARCH_ENABLED,
     WEB_FETCH_ENABLED,
     WEB_SEARCH_ALLOWED_TOOL_SET,
@@ -141,21 +144,22 @@ from backend.llm_gate import llm_slot
 from backend.rag.file_tools import (
     _canonical_path,  # 与 file_tools 索引/回读共用同一套路径规范化，避免两边算出不同键
     WRITE_FILE_TOOL_NAME,
-    APPEND_FILE_TOOL_NAME,
     DELETE_FILE_TOOL_NAME,
-    append_file,
+    EDIT_FILE_TOOL_NAME,
+    build_edit_file_tool,
     delete_file,
     handle_read_file_result,
     is_file_read_error,
-    is_mcp_read_ready,
     list_files,
     read_file,            # 旧 RAG 版读文件工具：代码保留、当前不绑定（见 build_workflow）
     read_file_full,
     read_file_preview,
     search_file_content,  # 旧 RAG 文件片段检索：代码保留、当前不绑定（见 build_workflow）
+    set_mcp_edit_file_tool,
     set_mcp_read_file_tool,
     set_mcp_write_file_tool,
     write_file,
+    write_output_dir,
 )
 from backend.rag.tools import retrieve_memory
 from backend.session_tools import list_conversations, recall_gist, recall_recent
@@ -257,7 +261,9 @@ COMPRESS_SYSTEM_PROMPT = (
 ANSWER_NOTE = (
     "\n\n【输出约定】先充分深度思考；需要补充信息时调用工具（长期记忆检索 / 文件读取 / 文件写入）。"
     "文件写入只在用户明确要求保存、导出或整理成文件时使用——不要为了给自己留记录而擅自写文件；"
-    "write_file 是整篇覆盖、append_file 是只往末尾追写，两者 file_path 都只要文件名或相对子路径"
+    "write_file 只用来新建文件（目标已存在会被拒绝）；改已有文件一律用 edit_file——"
+    "oldText 是文件里现成的一段原文，newText 是替换后的内容，多写几行就是插入、留空就是删除；"
+    "末尾追加就把锚点放在最后一行。两者 file_path 都只要文件名或相对子路径"
     "即可（会落在专用输出目录内）。"
     "delete_file 只在用户明确要求删除某个具体文件时调用，且必须单独占一轮、不要和别的工具一起调用"
     "（同一轮的工具会在用户答复后重新执行一遍）；被用户拒绝后不要再重试，把拒绝理由转述给用户即可。"
@@ -808,10 +814,11 @@ def _trace_file_refs(process_trace) -> list:
             continue
         kind = entry.get("kind")
         if kind == "tool_call":
-            # 写入 / 追加的文件不计入 file_refs：它是模型自己的产物，正文就在同轮 tool_call
+            # 写入的文件不计入 file_refs：它是模型自己的产物，正文就在同轮 tool_call
             # 参数里。计入会导致此后每一轮都按地址重新读盘、把自己的输出重复灌回上下文
-            # （每个文件每轮最高 HISTORY_FILE_TEXT_CAP 字）。
-            if _str(entry.get("name")) in (WRITE_FILE_TOOL_NAME, APPEND_FILE_TOOL_NAME):
+            # （每个文件每轮最高 HISTORY_FILE_TEXT_CAP 字）。edit_file 的参数名是 path
+            # 不是 file_path，本来就取不到，不必单列。
+            if _str(entry.get("name")) == WRITE_FILE_TOOL_NAME:
                 continue
             _add((entry.get("arguments") or {}).get("file_path"))
         elif kind == "tool_result":
@@ -1798,13 +1805,27 @@ def make_nodes(tool_node: ToolNode, llm_with_tools, role: str = "main"):
         for c in calls:
             name = c.get("name", "")
             args = c.get("args", {}) or {}
-            # write_file / append_file 的 content 是整篇（或整段）正文：原样进 trace 会一路灌进
+            # write_file 的 content 是整篇正文：原样进 trace 会一路灌进
             # process_trace(DB 列)、SSE 事件、前端工具卡、浏览器 localStorage，还会被压缩提示词
             # _trace_tool_calls 读走。正文本身已经落盘，trace 只是过程记录，故只留一段摘要。
             # 必须新建 dict：args 还挂在待回喂给模型的 AIMessage 上，原地改它会毁掉下一轮的工具调用参数。
             # 截断放在 emit 之前，实时视图与「刷新后按 DB 还原」才渲染得一样。
-            if name in (WRITE_FILE_TOOL_NAME, APPEND_FILE_TOOL_NAME) and isinstance(args.get("content"), str):
+            if name == WRITE_FILE_TOOL_NAME and isinstance(args.get("content"), str):
                 args = {**args, "content": _truncate(args["content"], WRITE_TRACE_CONTENT_CAP)}
+            elif name == EDIT_FILE_TOOL_NAME and isinstance(args.get("edits"), list):
+                # edit_file 的 oldText 是原文锚点、newText 是替换后的整段：两个都可能上万字。
+                # 与 content 同理，只截 trace 这份副本（逐条新建 dict），回喂模型的那份不动。
+                edits = []
+                for edit in args["edits"]:
+                    if not isinstance(edit, dict):
+                        edits.append(edit)
+                        continue
+                    one = dict(edit)
+                    for key in ("oldText", "newText"):
+                        if isinstance(one.get(key), str):
+                            one[key] = _truncate(one[key], WRITE_TRACE_CONTENT_CAP)
+                    edits.append(one)
+                args = {**args, "edits": edits}
             # id 必须落 trace：跨轮回带要把这轮还原成原生 assistant(tool_calls)+tool 消息，
             # 而 tool_call_id 是配对硬约束（缺了就只能靠位置猜，某次工具抛异常写一半就错位）。
             # 也要随事件下发：同轮并行时前端拿到的是一串没有先后关系的 call/result，
@@ -2600,6 +2621,65 @@ async def _load_write_tools() -> bool:
     return True
 
 
+async def _load_filesystem_edit_tools():
+    """连接官方 filesystem MCP 服务器，只摘 edit_file，造出模型侧的编辑工具。
+
+    return: StructuredTool（已做沙箱包装）或 None
+
+    与 _load_write_tools 的差异：
+      - **只摘 edit_file**，服务器其余工具（write_file / read_* / move_file /
+        create_directory …）一律丢弃。其中 write_file / read_file 与本项目现有工具同名，
+        真绑上去会顶掉经过沙箱的版本（理由见 _load_official_tools 的 docstring）。
+      - 允许目录由 WRITE_OUTPUT_DIR 决定：服务器启动参数里就写着它；模型传相对路径时
+        主进程先解析成绝对路径再交给它，两道门落在同一个目录上。
+    与 markdown-writer / web-search 同属**可选增量能力**：连不上只记警告、不阻止启动。
+    """
+    project_root = Path(__file__).resolve().parent.parent
+    try:
+        # 服务器会因为允许目录不存在直接退出，所以先把目录准备好（与 write_file 同一个函数）
+        edit_root = write_output_dir()
+    except OSError:
+        logger.warning("输出目录准备失败，本次不提供文件编辑能力", exc_info=True)
+        return None
+
+    try:
+        client = MultiServerMCPClient(
+            {
+                "filesystem-edit": {
+                    # 同 web-search：必须是 node 可执行文件 + 绝对路径 index.js，
+                    # 不能用 npx / .CMD（stdio 底层 CreateProcess，不经 cmd.exe）。
+                    "command": FILESYSTEM_EDIT_NODE_BIN,
+                    "args": [FILESYSTEM_EDIT_SERVER_ENTRY, str(edit_root)],
+                    "cwd": str(project_root),
+                    "transport": "stdio",
+                    # 服务器按 UTF-8 处理路径与正文；这两个变量沿用文件读取服务器的约定
+                    "env": {"PYTHONUNBUFFERED": "1", "PYTHONIOENCODING": "utf-8"},
+                }
+            },
+            handle_tool_errors=False,
+        )
+        tools = await client.get_tools()
+    except Exception:
+        logger.warning(
+            "filesystem MCP 未就绪，本次不提供文件内部编辑能力。请先安装依赖："
+            "npm install --prefix vendor/mcp-filesystem --omit=dev "
+            "@modelcontextprotocol/server-filesystem@2.4.3（需要 Node ≥24）；"
+            "或设 MCP_FILESYSTEM_EDIT_ENABLED=0 显式关闭。",
+            exc_info=True,
+        )
+        return None
+
+    raw = next((t for t in tools if t.name == EDIT_FILE_TOOL_NAME), None)
+    if raw is None:
+        logger.warning("filesystem MCP 未提供 edit_file 工具，跳过文件内部编辑能力")
+        return None
+
+    set_mcp_edit_file_tool(raw)
+    tool = build_edit_file_tool(raw)
+    logger.info("MCP 文件编辑工具已加载：%s", EDIT_FILE_TOOL_NAME)
+    return tool
+
+
 async def _load_web_search_tools() -> list:
     """连接 open-webSearch MCP 服务器，返回可交给模型的联网搜索工具。
 
@@ -2834,14 +2914,21 @@ async def build_workflow():
         if await _load_write_tools():
             # 写盘前是否先弹一张确认卡由 TOOL_APPROVAL_ENABLED 决定（见 backend/tool_approval）。
             # 开关关着时 maybe_wrap 原样返回，绑上去的还是模块里那个实例，行为一字不变。
+            # write_file 只负责新建文件；改已有文件走下面的 edit_file。
             tools += [maybe_wrap(write_file)]
-            # append_file 要先读回原文才能拼接，读工具没就绪就别绑（同上的理由）
-            if is_mcp_read_ready():
-                tools += [maybe_wrap(append_file)]
-            else:
-                logger.info("MCP 读取未就绪，本次不绑定 append_file（它需要读回原文）")
     else:
         logger.info("MCP 写文件已关闭（MCP_MARKDOWN_WRITER_ENABLED=0）")
+
+    if MCP_FILESYSTEM_EDIT_ENABLED:
+        # 独立可选能力：只摘官方 filesystem server 的 edit_file（按原文片段改文件）。
+        # 与上面的 markdown-writer 是两个服务器、两套工具——那边只负责新建文件，
+        # 修改已有文件只能走这里。
+        # 软失败：连不上返回 None，不影响已加载的任何工具。
+        edit_tool = await _load_filesystem_edit_tools()
+        if edit_tool is not None:
+            tools += [maybe_wrap(edit_tool)]
+    else:
+        logger.info("MCP 文件编辑已关闭（MCP_FILESYSTEM_EDIT_ENABLED=0）")
 
     if MCP_WEB_SEARCH_ENABLED:
         # 软失败：未就绪返回 []，不影响上面任何已加载的工具
@@ -2881,15 +2968,18 @@ async def build_workflow():
     # 子工具表必须在这里、**在 todo_write 与 task 进父表之前**扣出来——此刻它天然不含
     # 这两个，不用再写一遍「扣掉谁」的名单。父专属的按名字扣（见 _PARENT_ONLY_TOOL_NAMES）。
     #
-    # 开了写工具人工确认（TOOL_APPROVAL_ENABLED=1）时，write_file / append_file 也要一起
+    # 开了写工具人工确认（TOOL_APPROVAL_ENABLED=1）时，write_file / edit_file 也要一起
     # 留在父手里：子图**不挂 checkpointer**（见 _build_sub_graph 的说明），里面出现
     # interrupt() 会直接报错——与 delete_file 被排除出子图是同一条硬约束，不是新机制。
     sub_parent_only = _PARENT_ONLY_TOOL_NAMES
     if TOOL_APPROVAL_ENABLED:
-        sub_parent_only = sub_parent_only | {WRITE_FILE_TOOL_NAME, APPEND_FILE_TOOL_NAME}
+        sub_parent_only = sub_parent_only | {
+            WRITE_FILE_TOOL_NAME,
+            EDIT_FILE_TOOL_NAME,
+        }
         logger.info(
-            "写工具人工确认已开启（TOOL_APPROVAL_ENABLED=1）：write_file / append_file "
-            "只绑给父 agent，子 agent 本次不持有写工具"
+            "写工具人工确认已开启（TOOL_APPROVAL_ENABLED=1）：write_file / "
+            "edit_file 只绑给父 agent，子 agent 本次不持有写工具"
         )
     sub_tools = (
         [t for t in tools if t.name not in sub_parent_only]

@@ -84,7 +84,8 @@ copy .env.example .env
 
 | 能力 | 缺了会怎样 | 怎么补 |
 |---|---|---|
-| 写文件（`write_file` / `append_file`） | 模型只剩只读文件能力 | 把 [markdown-writer-mcp](https://github.com/robertbagge/markdown-writer-mcp) 源码放回 `vendor/markdown-writer-mcp/`，`go build -o bin/markdown-writer-mcp.exe ./cmd/markdown-writer-mcp` |
+| 写文件（`write_file`，只新建） | 模型没法新建文件 | 把 [markdown-writer-mcp](https://github.com/robertbagge/markdown-writer-mcp) 源码放回 `vendor/markdown-writer-mcp/`，`go build -o bin/markdown-writer-mcp.exe ./cmd/markdown-writer-mcp` |
+| 文件内部编辑（`edit_file`） | 已有文件改不了，只能新建 | `npm install --prefix vendor/mcp-filesystem --omit=dev @modelcontextprotocol/server-filesystem@2.4.3`（需要 Node ≥24） |
 | 联网搜索（`search` / `fetchWebContent`） | 没有搜索工具 | 放回 `vendor/open-websearch/` 的 `package.json`，`npm install --prefix vendor/open-websearch --omit=dev` |
 | 时间/抓 URL（官方 MCP 参考服务器） | 模型没有时间感知 | 放回 `vendor/mcp-servers/`（[官方仓库](https://github.com/modelcontextprotocol/servers)），再 `pip install tzlocal markdownify readabilipy protego` |
 | 网页渲染抓取 | 抓不到全靠 JS 渲染的 SPA 页面 | `npm install -g agent-browser` |
@@ -108,17 +109,17 @@ AI 回复气泡**外**的右下角有「修改 / 重新生成」两个按钮（�
 
 ### `TOOL_APPROVAL_ENABLED`：关键工具执行前先问你一句
 
-默认 `0`。设为 `1` 后，模型要调 `write_file`、`append_file`、`viking_write` 这三个**会落盘的写工具**时，
-这一轮会先停下来，聊天页弹出一张确认卡（写什么、往哪写、内容预览），你点「同意」它才真的执行，
-点「拒绝」或直接说不要，它会收到一句拒绝并换办法，而不是装作写成功了。
+默认 `0`。设为 `1` 后，模型要调 `write_file`、`edit_file`、`viking_write` 这三个
+**会落盘的写工具**时，这一轮会先停下来，聊天页弹出一张确认卡（写什么、往哪写、内容预览），
+你点「同意」它才真的执行，点「拒绝」或直接说不要，它会收到一句拒绝并换办法，而不是装作写成功了。
 
 只收这三个工具是有意的：`delete_file` 本来就有自己的确认流程（它要你点「同意删除」）；
-文件工具里其余的不动；心跳是无人值守的，开了这个开关后它会把这两个写工具从自己的工具箱里摘掉，
-否则一轮心跳会停在确认卡上等到世界末日——所以**开这个开关之前先想一下心跳那边要不要停**。
+文件工具里其余的不动；心跳是无人值守的，开了这个开关后它会把这两个写文件工具从自己的工具箱里
+摘掉，否则一轮心跳会停在确认卡上等到世界末日——所以**开这个开关之前先想一下心跳那边要不要停**。
 
 还有一处连带：写工具确认靠 `interrupt()` 停在图中间等人点，而**子 agent 的图没有 checkpointer，
-停了就续不回来**，所以开关打开后 `write_file` / `append_file` 只绑在主 agent 上，不再进子 agent
-的工具箱（子 agent 想写文件，把草稿交回主 agent 写）。
+停了就续不回来**，所以开关打开后 `write_file` / `edit_file` 只绑在主 agent 上，
+不再进子 agent 的工具箱（子 agent 想写文件，把草稿交回主 agent 写）。
 
 ### `TRACE_REPLAY_ENABLED`：把一轮历史的过程逐条重演
 
@@ -357,17 +358,22 @@ checkpointer 持久化图状态，代价远大于收益）；被暂停的一轮�
 
 ### 文件工具（MCP 子进程）
 
-两个独立子进程 MCP 服务器，各自**单独一个 `MultiServerMCPClient`**（不能合并：`get_tools()` 内部
+三个独立子进程 MCP 服务器，各自**单独一个 `MultiServerMCPClient`**（不能合并：`get_tools()` 内部
 `asyncio.gather` 没有 `return_exceptions`，一个起不来会把另一个的工具一起丢掉）：
 
 | 服务器 | 实现 | 模型可见的工具 | 失败策略 |
 |---|---|---|---|
 | `file-reader` | `MCP/server.py`（Python） | `read_file_preview` / `read_file_full` | 启动即报错 |
-| `markdown-writer` | `vendor/markdown-writer-mcp`（Go） | `write_file` / `append_file` | 降级为警告 |
+| `markdown-writer` | `vendor/markdown-writer-mcp`（Go） | `write_file`（只新建） | 降级为警告 |
+| `filesystem-edit` | 官方 `@modelcontextprotocol/server-filesystem`（Node） | `edit_file` | 降级为警告 |
 
-两者的原始 MCP 工具（`read_file` / `write`）都**不直接绑定给模型**，而是摘出来当隐藏后端
-（`set_mcp_read_file_tool` / `set_mcp_write_file_tool`），模型只见主进程包装过的版本。
-markdown-writer 的 `verify` / `json_read` / `json_write` / `json_query` 四个工具被全部丢弃。
+三者的原始 MCP 工具（`read_file` / `write` / `edit_file`）都**不直接绑定给模型**，而是摘出来当
+隐藏后端（`set_mcp_read_file_tool` / `set_mcp_write_file_tool` / `set_mcp_edit_file_tool`），
+模型只见主进程包装过的版本。markdown-writer 的 `verify` / `json_read` / `json_write` / `json_query`
+四个工具被全部丢弃；filesystem-edit 服务器自己的 `write_file` / `read_file` / `move_file` 等也一样
+——它们与本项目现有工具同名、且没有 `WRITE_OUTPUT_DIR` 沙箱，**只摘 `edit_file` 一个**。
+`edit_file` 用原文片段 `oldText` 当锚点、`newText` 当替换内容（多几行即插入、留空即删除），
+一次可传多处，全部匹配才落盘；`dryRun=true` 只回 diff 不写盘。
 
 **写入 / 删除类工具一律不绑定**：`workflow.MCP_DENIED_TOOLS` 把 file-reader 的 `upload_file`、
 `read_uploaded_file`、`list_uploaded_files`、`delete_uploaded_file` 全部摘掉。其中 `upload_file`
@@ -375,13 +381,15 @@ markdown-writer 的 `verify` / `json_read` / `json_write` / `json_query` 四个�
 `uuid_` 前缀只挡得住绝对路径、**挡不住 `..`**（实测 `../../../../x` 会真的写到 `temp_dir` 之外），
 等于给模型一条绕过 `WRITE_OUTPUT_DIR` 沙箱、写出任意字节（base64）的通道。摘完之后模型对文件系统
 只剩**只读**能力（`read_file_preview` / `read_file_full` / `get_file_info` / `list_supported_formats` /
-`search_documents` / `analyze_file_content`），唯一的写入通道是沙箱内的 `write_file` / `append_file`
-（前者整篇覆盖，后者只往末尾追写）。
+`search_documents` / `analyze_file_content`），唯一的写入通道是沙箱内的 `write_file` /
+`edit_file`（只新建 / 按片段改）。
 
-**写入沙箱**：markdown-writer 自身**没有任何沙箱**（路径校验只有一句「不含 `..`」，绝对路径原样接受、
-后缀不校验），所以目录限制由主进程在 `backend/rag/file_tools._resolve_write_target` 强制——
-realpath 后必须落在 `WRITE_OUTPUT_DIR` 内、后缀在 `WRITE_ALLOWED_SUFFIXES` 白名单内、且不含 `..`
-（最后一条与 Go 侧校验对齐，否则会被子进程拒绝、模型只看到一句英文错误）。
+**写入沙箱**：markdown-writer 与官方 filesystem 服务器自身都**没有本项目这套沙箱**（前者路径校验
+只有一句「不含 `..`」，后者只把允许目录写进启动参数、不校验后缀），所以目录与后缀限制都由主进程在
+`backend/rag/file_tools._resolve_write_target` 强制——realpath 后必须落在 `WRITE_OUTPUT_DIR` 内、
+后缀在 `WRITE_ALLOWED_SUFFIXES` 白名单内、且不含 `..`（最后一条与 Go 侧校验对齐，否则会被子进程
+拒绝、模型只看到一句英文错误）。`edit_file` 走的是同一个门：模型给相对文件名时，主进程先解析成
+绝对路径再交给 Node 子进程，两道门落在同一个目录上。
 单次写入超 `WRITE_MAX_CHARS` **拒绝而非截断**（截断会静默写出半份文件）。
 
 ### 网页渲染抓取（进程内工具，不是 MCP）

@@ -94,10 +94,9 @@ def _merge_body(target: Path, content, mode: str) -> str:
            mode - replace 或 append
     做什么的: 校验正文，append 时拼上原文
     大致流程与解释:
-        1. 上限只管「本次传入的量」，与 append_file 同口径——不是追加后的总长
+        1. 上限只管「本次传入的量」，不是追加后的总长
         2. 超限只拒绝、不截断：截断会静默写出半份文件，比报错更糟
         3. 追加时原文末尾没有换行就补一个，免得新内容粘在上一行尾巴上
-           （append_file 也是这么做的，两处行为保持一致）
     return: 要落盘的完整正文
     """
     if mode not in _MODES:

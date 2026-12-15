@@ -465,6 +465,35 @@ WRITE_MAX_CHARS = int(os.getenv("WRITE_MAX_CHARS", "100000"))
 # 正文本身已落盘，trace 只是过程记录；原样入库会灌爆 DB/SSE/前端 localStorage/压缩提示词。
 WRITE_TRACE_CONTENT_CAP = int(os.getenv("WRITE_TRACE_CONTENT_CAP", "500"))
 
+# ── MCP 文件编辑（官方 filesystem server，Node 子进程）──────────────────
+# write_file 现在只负责新建文件，已有的文件要改一句就得整篇重写——那正是这个工具要补的：
+# 给出文件里的一段原文当锚点，换成新内容；新内容多几行就是插入，newText 为空就是删除。
+# 目录白名单仍由 WRITE_OUTPUT_DIR 决定，与写工具同一个沙箱。
+#
+# 与 markdown-writer / web-search 同为**可选增量能力**：连不上只记警告、不阻止启动
+# （node_modules 不入库，全新克隆本来就没有）。首次使用前先装依赖（版本写死，便于复现）：
+#   npm install --prefix vendor/mcp-filesystem --omit=dev @modelcontextprotocol/server-filesystem@2.4.3
+# 该包要求 Node ≥24（2026-12 本机 v24.14.0，满足）。
+MCP_FILESYSTEM_EDIT_ENABLED = os.getenv("MCP_FILESYSTEM_EDIT_ENABLED", "1") == "1"
+# 与 WEB_SEARCH_NODE_BIN 同一条理由：Windows 上 npm 全局 shim 是 .CMD，MCP stdio 底层
+# 是 CreateProcess、不经 cmd.exe，.CMD 无法执行；只能用 node 可执行文件 + 绝对路径 index.js。
+FILESYSTEM_EDIT_NODE_BIN = os.getenv(
+    "FILESYSTEM_EDIT_NODE_BIN", shutil.which("node") or "node"
+)
+FILESYSTEM_EDIT_SERVER_ENTRY = os.getenv(
+    "FILESYSTEM_EDIT_SERVER_ENTRY",
+    str(
+        Path(__file__).resolve().parent.parent
+        / "vendor"
+        / "mcp-filesystem"
+        / "node_modules"
+        / "@modelcontextprotocol"
+        / "server-filesystem"
+        / "dist"
+        / "index.js"
+    ),
+)
+
 # ── MCP 网络搜索（open-webSearch，Node 子进程）────────────────────────
 # 让 AI 能联网搜索并读取网页正文。与 markdown-writer 同为**可选增量能力**：
 # 连不上只记警告、不阻止启动（node_modules 不入库，全新克隆本来就没有）。
@@ -627,7 +656,7 @@ TODO_WRITE_ENABLED = os.getenv("TODO_WRITE_ENABLED", "1") == "1"
 SUB_AGENT_ENABLED = os.getenv("SUB_AGENT_ENABLED", "1") == "1"
 
 # ── 写类工具的人工确认（默认关）────────────────────────────────────
-# 打开后，会改磁盘 / 改资料库的三个写工具（write_file / append_file / viking_write）
+# 打开后，会改磁盘 / 改资料库的三个写工具（write_file 新建 / edit_file 修改 / viking_write）
 # 调用前先在工具内部 interrupt() 挂起，由前端弹一张确认卡；用户点同意才真的执行，
 # 答复走 /answer 续跑（和 delete_file 现成的确认链同一条路）。
 # 默认关（"0"）：这些工具仍是原对象，调用即执行，与不开关时完全一致。

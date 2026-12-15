@@ -1,4 +1,5 @@
-"""文件读取工具：预览探针 + 全文直注（两者都不入库）；以及文件写入工具 write_file / append_file、删除工具 delete_file。
+"""文件读取工具：预览探针 + 全文直注（两者都不入库）；以及新建文件工具 write_file、
+文件内部编辑工具 edit_file、删除工具 delete_file。
 
 删文件是**唯一带人工确认**的工具，且这个确认在工具内部完成（不走 MCP）：
 
@@ -23,21 +24,24 @@
 
 写文件同理，走另一个 MCP 子进程（markdown-writer，Go）：
 
-    write_file(@tool)         把正文写入 WRITE_OUTPUT_DIR 内的文件，**整篇覆盖**。
-                              **沙箱在主进程强制**（见 _resolve_write_target）——
-                              markdown-writer 自身没有任何沙箱，路径校验只有一句「不含 ..」，
-                              绝对路径原样接受、后缀不校验，所以限制目录范围这件事只能由这里做。
-                              真正落盘走 _write_via_mcp：即 MCP 子进程的 write
-                              （临时文件 + rename 的原子写入），由 workflow.build_workflow
-                              经 set_mcp_write_file_tool 注入；该原始工具不绑定给模型，
-                              且它连同 verify/json_* 一起被丢弃。
-    append_file(@tool)        往已有文件**末尾追加**，原有内容一个字不动。沙箱校验与
-                              write_file 完全同一套、落盘也是同一个 MCP write，区别只在
-                              正文：先经 _read_via_mcp 取回原文件现有正文，拼成
-                              「原文 + 追加内容」再原子写回。markdown-writer 本身没有 append
-                              模式（只有整篇覆盖），所以追加只能这样拼——这也是它必须先
-                              读回原文的原因；读不回原文时宁可报错也不落盘，否则等于清空文件。
-    模型侧只有这两个写工具：write_file / append_file。
+    write_file(@tool)         **只用于新建文件**：目标已存在就拒绝，并提示改用 edit_file。
+                              路径解析、绝对路径与后缀白名单都在主进程校验（见
+                              _resolve_write_target）——markdown-writer 自身没有任何沙箱，
+                              路径校验只有一句「不含 ..」，绝对路径原样接受、后缀不校验，
+                              所以限制目录范围这件事只能由这里做。真正落盘走 _write_via_mcp：
+                              即 MCP 子进程的 write（临时文件 + rename 的原子写入），由
+                              workflow.build_workflow 经 set_mcp_write_file_tool 注入；
+                              该原始工具不绑定给模型，且它连同 verify/json_* 一起被丢弃。
+    模型侧的写工具是这两个：write_file（只新建）、edit_file（改已有文件）。
+
+另一个**文件内部编辑**工具，走官方 filesystem MCP 服务器（Node，不是 markdown-writer）：
+
+    edit_file(@tool)          按原文片段改文件：oldText 是锚点，newText 是替换后的内容。
+                              新内容多几行 = 插入，newText 为空 = 删除；一次可多处编辑，
+                              全有匹配才落盘。沙箱仍是同一套（_resolve_write_target），
+                              真正落盘走 _edit_file_impl → 注入的原始 MCP edit_file。
+                              之所以单开一个服务器：markdown-writer 只有整篇覆盖，
+                              官方这个服务器的 edit_file 才会做「按片段定位 + diff 预览」。
 
 以下旧 RAG 链路的代码完整保留、当前**不绑定给模型**（需要时可加回 tools 列表回切）：
 
@@ -64,7 +68,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
-from langchain_core.tools import tool
+from langchain_core.tools import StructuredTool, tool
 from langgraph.prebuilt import ToolRuntime
 from langgraph.types import interrupt
 
@@ -86,11 +90,12 @@ logger = logging.getLogger(__name__)
 # 面向模型的写文件工具名。workflow 记 trace / 过滤 file_refs 都要按它判断，
 # 三处必须一致，故在此导出为常量（而不是各写各的字面量）。
 WRITE_FILE_TOOL_NAME = "write_file"
-# 追加写工具名。与上面同理：workflow 按它做 trace 正文截断、并把它排除出 file_refs。
-APPEND_FILE_TOOL_NAME = "append_file"
 # 删文件工具名。与上面同理：workflow 组装子 agent 的工具表时要按它排除——本工具内部
 # 用 interrupt() 挂起等人工审批，而审批只作用于父会话的 thread，子 agent 拿不到答复。
 DELETE_FILE_TOOL_NAME = "delete_file"
+# 文件内部编辑工具名。workflow 记 trace 时要按它截断 oldText/newText，组装子 agent 的
+# 工具表时也要按它排除（开了人工确认后它同样不能出现在无 checkpointer 的子图里）。
+EDIT_FILE_TOOL_NAME = "edit_file"
 
 # 主进程 read_file 解码用的「隐藏」原始 MCP read_file 工具。
 # 由 workflow.build_workflow 在异步启动阶段经 set_mcp_read_file_tool 注入；
@@ -101,20 +106,15 @@ _mcp_read_tool = None
 # 经 set_mcp_write_file_tool 注入；同样不绑定给模型——模型只见沙箱化后的 write_file。
 _mcp_write_tool = None
 
+# 主进程 edit_file 落盘用的「隐藏」原始 MCP edit_file 工具（官方 filesystem server）。
+# 由 workflow.build_workflow 经 set_mcp_edit_file_tool 注入；模型只见做过沙箱校验的版本。
+_mcp_edit_tool = None
+
 
 def set_mcp_read_file_tool(raw_tool) -> None:
     """注入原始 MCP read_file 适配器工具（解码走子进程，主进程不 import 文件解析库）。"""
     global _mcp_read_tool
     _mcp_read_tool = raw_tool
-
-
-def is_mcp_read_ready() -> bool:
-    """隐藏的 MCP read 是否已注入。
-
-    append_file 要先读回原文件正文才能拼接，没有它这个工具必然报错——
-    调用方（workflow.build_workflow）据此决定绑不绑，而不是绑上去让模型白烧一轮。
-    """
-    return _mcp_read_tool is not None
 
 
 async def _read_via_mcp(
@@ -180,6 +180,16 @@ def set_mcp_write_file_tool(raw_tool) -> None:
     _mcp_write_tool = raw_tool
 
 
+def set_mcp_edit_file_tool(raw_tool) -> None:
+    """注入原始 MCP edit_file 适配器工具（官方 filesystem server）。
+
+    与 write 同一个套路：这个原始工具**不绑定给模型**，只作内部执行器；模型看到的是
+    下面做了沙箱校验、并可能被人工确认包一层的那份。
+    """
+    global _mcp_edit_tool
+    _mcp_edit_tool = raw_tool
+
+
 async def _write_via_mcp(abs_path: str, content: str) -> str:
     """调用注入的原始 MCP write 落盘，返回成功串或 "Error: " 开头的错误串。
 
@@ -207,6 +217,15 @@ def _write_output_dir() -> Path:
     d = Path(os.path.realpath(d))
     d.mkdir(parents=True, exist_ok=True)
     return d
+
+
+def write_output_dir() -> Path:
+    """公开的写入门控根目录（已 realpath、已确保存在）。
+
+    只给 workflow 用：启动 filesystem MCP 之前必须把允许目录准备好，否则服务器会因为
+    目录不存在直接退出，edit_file 永远装不上。真正写盘仍然只走下面那套沙箱。
+    """
+    return _write_output_dir()
 
 
 def _resolve_write_target(file_path: str):
@@ -251,16 +270,18 @@ def _resolve_write_target(file_path: str):
 @tool
 async def write_file(file_path: str, content: str) -> str:
     """
-    param: file_path - 要写入的文件名或相对子路径（如 "周计划.md"、"plans/周计划.md"）
+    param: file_path - 要新建的文件名或相对子路径（如 "周计划.md"、"plans/周计划.md"）
            content - 要写入的完整正文（Markdown / 纯文本）
-    做什么的: 把一段正文保存成本地文件，用于帮用户把计划、笔记、整理结果落成文件。
+    做什么的: **只用于新建文件**：把一段正文保存成本地新文件（计划、笔记、整理结果）。
+              目标文件已存在时直接拒绝——修改已有文件请用 edit_file（按原文片段改），
+              整篇重写也走 edit_file（oldText 给整篇原文，newText 给新正文）。
               只能写入专用输出目录，写到别处会被拒绝。
     大致流程与解释:
         1. 把 file_path 解析到输出目录内并做沙箱校验（越界 / 含 .. / 后缀不在白名单一律拒绝）
-        2. 调注入的原始 MCP write 落盘（子进程原子写入：临时文件 + rename）
+        2. 文件已存在则拒绝，不落盘
+        3. 调注入的原始 MCP write 落盘（子进程原子写入：临时文件 + rename）
     注意: 只在用户明确要求「保存 / 导出 / 写成文件 / 整理成一份」时调用，
           不要为了给自己留记录而擅自写文件；file_path 给文件名即可，不必传绝对路径。
-          若要修改已有文件，先 read_file_full 读回原文，再整体重写。
           禁止擅自修改 skill.md：它是系统提示词的一部分，由用户自己维护，每次改动都会
           让整轮提示词失效。除非用户在本轮明确要求改它，否则一律不许写入 / 覆盖 skill.md，
           也不要「顺手」更新它——哪怕你发现它过时、有错、漏了条目，也要先口头告诉用户，
@@ -270,6 +291,13 @@ async def write_file(file_path: str, content: str) -> str:
     target = _resolve_write_target(file_path)
     if isinstance(target, str):          # 沙箱拒绝：已经是 "Error: " 开头的错误串
         return target
+
+    if target.exists():
+        return (
+            f"Error: 文件已存在：{target.name}。write_file 只用于新建文件；"
+            "修改已有文件请用 edit_file（oldText 锚定原文片段、newText 是替换后的内容，"
+            "整篇重写就让 oldText 覆盖整篇原文）"
+        )
 
     body = content if isinstance(content, str) else str(content or "")
     if not body.strip():
@@ -287,68 +315,67 @@ async def write_file(file_path: str, content: str) -> str:
     return f"已写入 {target.name}（{len(body.encode('utf-8'))} 字节）→ {target}"
 
 
-@tool
-async def append_file(file_path: str, content: str) -> str:
+async def _edit_file_impl(path: str, edits: list, dryRun: bool = False) -> str:
+    """edit_file 的实现：先过写入门控，再把绝对路径交给注入的原始 MCP 工具。
+
+    param: path —— 模型给的文件名或相对子路径；相对输出目录解析，绝对路径必须已在目录内
+           edits —— 编辑数组，每项 {oldText, newText}；oldText 是文件里的原文片段
+           dryRun —— 只回 diff、不落盘
+    return: MCP 服务器返回的 diff / 成功提示，或 "Error: " 开头的错误串
+
+    沙箱与 write_file 完全同一套（见 _resolve_write_target）：目录外、
+    含 ..、后缀不在白名单，都在这层就被拦下，子进程根本收不到调用。
     """
-    param: file_path - 要追加的文件名或相对子路径（如 "耗时记录.md"、"notes/日志.md"）
-           content - 要追加到文件末尾的正文（Markdown / 纯文本）
-    做什么的: 把一段正文**追加到已有文件的末尾**，文件里原有的内容一个字都不动。
-              和 write_file 的区别：write_file 是**整篇覆盖**（原有内容全没了），
-              append_file 是**只加尾巴**（原有内容原样保留）。往日志 / 记录 / 清单后面
-              续写、或往一份已整理好的文件里补一段时用这个；新建文件、整篇重写用 write_file。
-              只能写入专用输出目录，写到别处会被拒绝。
-    大致流程与解释:
-        1. 把 file_path 解析到输出目录内并做沙箱校验（越界 / 含 .. / 后缀不在白名单一律拒绝）
-            ——与 write_file 同一套校验、同一个 MCP write 落盘
-        2. 文件已存在且非空时，用隐藏的 MCP read 取回它现在的正文；读失败就中止，
-           绝不拿半截内容去覆盖原文件（那等于清空它）。文件不存在或为空则按新建处理
-        3. 拼成「原文 + 追加内容」后调隐藏的 MCP write 原子落盘（临时文件 + rename）
-    注意: 只在用户明确要求「追加 / 续写 / 记到后面 / 再补一段」时调用；
-          不要为了给自己留记录而擅自写文件；file_path 给文件名即可，不必传绝对路径。
-          原文件末尾没有换行时会自动补一个，避免新内容粘在上一行尾部。
-          禁止擅自修改 skill.md：它是系统提示词的一部分，由用户自己维护，每次改动都会
-          让整轮提示词失效。除非用户在本轮明确要求改它，否则一律不许追加 / 覆盖 skill.md，
-          也不要「顺手」更新它——哪怕你发现它过时、有错、漏了条目，也要先口头告诉用户，
-          由他决定改不改、怎么改。
-    return: 追加成功提示（文件名 + 本次追加字节数 + 追加后总字数）或错误提示
-    """
-    target = _resolve_write_target(file_path)
+    if _mcp_edit_tool is None:
+        return "Error: 文件编辑工具未初始化（MCP 未启用）"
+
+    target = _resolve_write_target(path)
     if isinstance(target, str):          # 沙箱拒绝：已经是 "Error: " 开头的错误串
         return target
 
-    body = content if isinstance(content, str) else str(content or "")
-    if not body.strip():
-        return "Error: content 为空，没有可追加的内容"
-    if WRITE_MAX_CHARS > 0 and len(body) > WRITE_MAX_CHARS:
-        # 与 write_file 同口径：只拒绝、不截断；上限只管「本次追加的量」，不是追加后的总长
-        return (
-            f"Error: 单次追加上限 {WRITE_MAX_CHARS} 字，本次 {len(body)} 字；"
-            "请分多次、每次追加一部分"
-        )
+    if not isinstance(edits, list) or not edits:
+        return "Error: edits 为空，没有可编辑的内容"
 
-    # 取回原文。存在且非空才去读——TextHandler._validate_file 对 0 字节文件直接报错，
-    # 先看大小能把这条例外绕开。主进程只做 stat（不读内容、不写内容），真正读写都在 MCP 子进程。
-    existing = ""
     try:
-        has_body = target.exists() and target.stat().st_size > 0
-    except OSError as exc:
-        return f"Error: 无法访问 {target.name}：{exc}"
-    if has_body:
-        existing = await _read_via_mcp(str(target))
-        if _is_error_output(existing):
-            # 读不回原文就宁可不写：拿空串去 overwrite 会把整份文件清掉
-            return f"Error: 读取原文件失败，已放弃追加（{existing}）"
+        # 参数名照原始 MCP 工具：path / edits / dryRun。翻译只发生在路径这一步——
+        # 模型传的可能是相对文件名，官方服务器按进程 cwd 解析会把目录判成越界。
+        content = await _mcp_edit_tool.ainvoke(
+            {"path": str(target), "edits": edits, "dryRun": bool(dryRun)}
+        )
+        return _block_text(content)
+    except Exception as exc:
+        # 与 _write_via_mcp 同约定：异常收敛成错误串回给模型，不中断这一轮对话
+        return f"Error: 编辑失败：{exc}"
 
-    # 原文末尾没有换行时补一个，免得新内容粘在上一行尾部
-    sep = "\n" if existing and not existing.endswith("\n") else ""
-    merged = existing + sep + body
 
-    text = await _write_via_mcp(str(target), merged)
-    if text.startswith("Error:"):
-        return text
-    return (
-        f"已追加到 {target.name}（本次 +{len(body.encode('utf-8'))} 字节，"
-        f"追加后共 {len(merged)} 字）→ {target}"
+_EDIT_FILE_DESCRIPTION_SUFFIX = """
+
+【用法补充（必读）】
+- path：文件名或相对子路径，相对写入目录解析；绝对路径必须已经在该目录内。
+- edits：数组，每项 {"oldText": 原文片段, "newText": 替换后的内容}。
+  - 替换：oldText 填要被换掉的那段，newText 填换上去的内容。
+  - 插入：oldText 填相邻的一行作锚点，newText = 那一行 + 换行 + 新增内容（锚点行要原样保留）。
+  - 删除：newText 填空字符串。
+  - 一次可以传多条；**只要有一条 oldText 匹配不上，整批都不会落盘**。
+- oldText 必须在文件里唯一。片段太短（例如只写「- 今天」）可能命中多处、改错地方；
+  先 read_file_full 读回原文，再复制一段足够长的原文当锚点。
+- 改之前先 dryRun=true 看 diff，确认位置对了再 dryRun=false 落盘。
+- 只支持 UTF-8 文本。非 UTF-8 文件（例如 GBK 记事本）请改用 write_file 整篇重写。
+- 禁止擅自修改 skill.md：它是系统提示词的一部分，除非用户本轮明确要求，否则不许动。
+"""
+
+
+def build_edit_file_tool(raw_tool) -> StructuredTool:
+    """用原始 MCP edit_file 的参数表，造出模型侧那个做过沙箱校验的 edit_file。
+
+    参数名与描述沿用官方工具（path / edits / dryRun），只在末尾补一段中文用法；
+    不另造 schema，免得模型看到两套字段名。原始工具本身不绑定给模型。
+    """
+    return StructuredTool.from_function(
+        coroutine=_edit_file_impl,
+        name=EDIT_FILE_TOOL_NAME,
+        description=(raw_tool.description or "") + _EDIT_FILE_DESCRIPTION_SUFFIX,
+        args_schema=raw_tool.args_schema,
     )
 
 

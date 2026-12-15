@@ -12,7 +12,8 @@
 
 不包 delete_file：
     它自己的 interrupt() 里带着更具体的信息（删除理由 + 文件路径），前端那张卡也按这个
-    形状渲染；再包一层只会把 payload 套成双层。三个写工具没有这种自带确认，才需要包。
+    形状渲染；再包一层只会把 payload 套成双层。另外三个写工具（新建文件 / 编辑文件 /
+    写资料库）没有这种自带确认，才需要包。
 """
 
 from __future__ import annotations
@@ -27,14 +28,18 @@ from backend.config import TOOL_APPROVAL_ENABLED
 # 受确认保护的写类工具 → 中文动作名。label 直接进前端确认卡的标题
 # （「⚠ 想<label>，需要你确认」），名称必须和真实工具名一字不差。
 APPROVAL_TOOL_LABELS = {
-    "write_file": "写入一个文件",
-    "append_file": "往文件末尾追加内容",
+    "write_file": "新建一个文件",
     "viking_write": "写入资料库",
+    "edit_file": "修改一个文件",
 }
 
-# 每个工具「改的是哪个东西」取哪个参数：文件和资料库的参数名不同，
-# 前端要靠它显示目标路径 / URI，否则用户只能看正文预览、不知道写到哪。
-_TARGET_KEYS = {"write_file": "file_path", "append_file": "file_path", "viking_write": "uri"}
+# 每个工具「改的是哪个东西」取哪个参数：文件 / 资料库 / 片段编辑的参数名不同，
+# 前端要靠它显示目标路径 / URI，否则用户只能看正文预览、不知道改到哪。
+_TARGET_KEYS = {
+    "write_file": "file_path",
+    "viking_write": "uri",
+    "edit_file": "path",
+}
 
 
 def _preview_body(content: Any, limit: int = 160) -> str:
@@ -50,6 +55,37 @@ def _preview_body(content: Any, limit: int = 160) -> str:
     if len(flat) <= limit:
         return flat
     return flat[:limit] + f"…（共 {len(flat)} 字）"
+
+
+def _preview_edits(edits: Any, limit: int = 160) -> str:
+    """把 edit_file 的 edits 数组压成一行：几处、每处把什么换成什么。
+
+    每处的 oldText / newText 各只留开头 40 字——确认卡要的是「改哪儿、大改还是小改」，
+    不是完整 diff；用户真要看全文可以点取消后用网页端查看文件。
+
+    param: edits —— 模型传的编辑数组（每项 {oldText, newText}）
+    return: 形如「3 处：「旧内容」→「新内容」；…」的一行摘要；空数组返回 ""
+    """
+    if not isinstance(edits, list) or not edits:
+        return ""
+
+    parts = []
+    for edit in edits:
+        if not isinstance(edit, dict):
+            continue
+        old = " ".join(str(edit.get("oldText") or "").split())
+        new = " ".join(str(edit.get("newText") or "").split())
+        if new == "":
+            parts.append(f"「{old[:40]}」→ 删除")
+        else:
+            parts.append(f"「{old[:40]}」→「{new[:40]}」")
+
+    if not parts:
+        return ""
+    summary = f"{len(parts)} 处：" + "；".join(parts)
+    if len(summary) <= limit:
+        return summary
+    return summary[:limit] + f"…（共 {len(parts)} 处）"
 
 
 def with_approval(base_tool) -> StructuredTool:
@@ -75,13 +111,19 @@ def with_approval(base_tool) -> StructuredTool:
         # 中断点。payload 是前端的输入：tool 决定卡片的标题与字段布局，
         # target 是目标路径 / URI，preview 是正文摘要，query 保留一句人话说明
         # （老前端的「理由」栏会读它，保持兼容）。
+        target_value = kwargs.get(target_key) or ""
+        if name == "edit_file":
+            # edit_file 没有 content，要改的内容在 edits 数组里，压成「几处、换成什么」
+            preview = _preview_edits(kwargs.get("edits"))
+        else:
+            preview = _preview_body(kwargs.get("content"))
         decision = interrupt(
             {
                 "tool": name,
                 "label": label,
-                "target": str(kwargs.get(target_key) or ""),
-                "preview": _preview_body(kwargs.get("content")),
-                "query": f"要{label}：{kwargs.get(target_key) or '（未提供目标）'}",
+                "target": str(target_value),
+                "preview": preview,
+                "query": f"要{label}：{target_value or '（未提供目标）'}",
             }
         )
 
