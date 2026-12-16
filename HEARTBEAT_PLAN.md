@@ -337,7 +337,7 @@ backend/heartbeat/
    | 给 | 不给 |
    |---|---|
    | `todo_write` | `delete_file` |
-   | `write_file`、`append_file` | `task` |
+   | `write_file`（新建）、`edit_file`（改已有） | `task` |
    | `list_files`、`read_file_preview`、`read_file_full` | |
    | `list_conversations`、`recall_recent`、`recall_gist`、`retrieve_memory` | |
    | `fetch_rendered_preview`、`fetch_rendered_full` | |
@@ -345,7 +345,7 @@ backend/heartbeat/
 
    组装方式照抄 `workflow.py:2534-2621`，但**独立组装**：不能复用 `build_workflow()`，那个函数把 `delete_file`（`:2593`）和 `task`（`:2611`）硬绑死了。
 
-3. `write_file` 三条护栏：
+3. `write_file` / `edit_file` 三条护栏：
    - 路径必须落在 `WRITE_OUTPUT_DIR`（`config.py:293`）之内
    - 单次心跳最多写 3 个文件（多出来的让模型合并）
    - 每个文件写一行进 `heartbeat_runs.files_written`
@@ -507,7 +507,7 @@ HEARTBEAT_TOKEN=
 ```
 
 **`HEARTBEAT_PLAN_PATH` 必须落在 `WRITE_OUTPUT_DIR` 里面**——那个文件的条目是 AI 自己在对话里
-写进去的（`write_file` / `append_file`），心跳只负责读。指到 AI 写不了的地方，这条链断在第一步：
+写进去的（`write_file` / `edit_file`），心跳只负责读。指到 AI 写不了的地方，这条链断在第一步：
 AI 写得进去别处，心跳永远读到空文件。默认值就是 `WRITE_OUTPUT_DIR/提醒.md`。
 
 ---
@@ -590,7 +590,7 @@ AI 写得进去别处，心跳永远读到空文件。默认值就是 `WRITE_OUT
 
 ```
 用户在对话里说「周三提醒我交周报」
-  → 芳乃调 append_file 往 提醒.md 追加一行：- [ ] 交周报（截止 2026-10-28 18:00）
+  → 芳乃调 edit_file 往 提醒.md 加一行（锚在最后一行）：- [ ] 交周报（截止 2026-10-28 18:00）
   → 心跳每 30 分钟读 提醒.md，到点前 24h 内 / 已逾期就判 action
   → execute 层干活 → heartbeat_notify 入队
   → deliver 调主图，用芳乃的口吻发给微信
@@ -600,7 +600,7 @@ AI 写得进去别处，心跳永远读到空文件。默认值就是 `WRITE_OUT
 三处配套改动：
 
 1. **`PERSONA_PROMPT` 加了第六节**（`backend/config.py`）：告诉芳乃这个文件存在、格式是什么、
-   什么时候该写、办完要勾掉、`append_file` 追加 / `write_file` 整篇覆盖的区别。
+   什么时候该写、办完要勾掉、`edit_file` 怎么按原文片段改（加行 / 勾掉）/ `write_file` 只新建的区别。
 2. **路径改到 `WRITE_OUTPUT_DIR` 里**：`HEARTBEAT_PLAN_PATH` 默认值改为
    `WRITE_OUTPUT_DIR/提醒.md`。指到 AI 写不了的地方，整条链第一步就断。
 3. ~~重复提醒的闸~~ —— **已删除**。这条是没讨论过就加的，而且它把一条从没送出去过的提醒

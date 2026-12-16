@@ -360,7 +360,8 @@ _EDIT_FILE_DESCRIPTION_SUFFIX = """
 - oldText 必须在文件里唯一。片段太短（例如只写「- 今天」）可能命中多处、改错地方；
   先 read_file_full 读回原文，再复制一段足够长的原文当锚点。
 - 改之前先 dryRun=true 看 diff，确认位置对了再 dryRun=false 落盘。
-- 只支持 UTF-8 文本。非 UTF-8 文件（例如 GBK 记事本）请改用 write_file 整篇重写。
+- 只支持 UTF-8 文本。非 UTF-8 文件（例如 GBK 记事本）不要直接用 edit_file，
+  先跟用户确认怎么处理（另存为 UTF-8，或确认后删掉重建成新的）。
 - 禁止擅自修改 skill.md：它是系统提示词的一部分，除非用户本轮明确要求，否则不许动。
 """
 
