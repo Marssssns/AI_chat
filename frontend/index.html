@@ -360,6 +360,62 @@
     .row.ai   .bubble { background: var(--card-ai);   border-bottom-left-radius: 4px; }
     .stream-bubble { max-width: 78%; }   /* 流式消息包含思考/工具，略放宽 */
 
+    /* 用户气泡里的图片：文字在上、缩略图在下。缩略图用限制尺寸的 img，宽度不撑破气泡 */
+    .bubble-images { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+    .bubble-images img {
+      max-width: 160px;
+      max-height: 160px;
+      border-radius: 10px;
+      display: block;
+      border: 1px solid var(--border);
+    }
+
+    /* 待发送图片的预览条：在输入框上方，缩略图带一个移除小叉 */
+    .image-preview {
+      max-width: 760px;
+      margin: 0 auto 8px;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    .image-preview[hidden] { display: none; }
+    .img-chip {
+      position: relative;
+      width: 64px;
+      height: 64px;
+      border-radius: 10px;
+      overflow: hidden;
+      border: 1px solid var(--border);
+      background: #fff;
+    }
+    .img-chip img { width: 100%; height: 100%; object-fit: cover; display: block; }
+    .img-chip button {
+      position: absolute;
+      top: 2px;
+      right: 2px;
+      width: 18px;
+      height: 18px;
+      border: none;
+      border-radius: 50%;
+      background: rgba(0, 0, 0, .55);
+      color: #fff;
+      font-size: 12px;
+      line-height: 1;
+      cursor: pointer;
+      display: grid;
+      place-items: center;
+    }
+
+    /* 思维导图：工具卡里的可交互 iframe（高度固定，内部自己滚动缩放） */
+    .mindmap-frame {
+      width: 100%;
+      height: 420px;
+      margin-top: 8px;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      background: #fff;
+    }
+
     /* 待发送：生成中按了发送，消息先落到对话里排队，当前轮结束后自动发出。
        降透明 + 虚线边框 + 右下角小字，三个信号叠起来才够明确——只降透明度看起来会像
        「发不出去的灰按钮」，只加小字又容易被忽略。 */
@@ -729,6 +785,24 @@
     #stop:hover  { background: #D6C3A1; }
     #stop:active { transform: scale(.94); }
     .stop-icon { display: block; width: 11px; height: 11px; border-radius: 2px; background: #7A6B54; }
+
+    /* 图片按钮：和停止键同款次要色小圆钮，放在输入框最左 */
+    #btnImage {
+      flex-shrink: 0;
+      width: 32px; height: 32px;
+      margin-bottom: 4px;
+      border: none;
+      border-radius: 50%;
+      background: #EFE6D6;
+      color: #8A7A61;
+      font-size: 15px;
+      cursor: pointer;
+      display: grid;
+      place-items: center;
+      transition: background .2s ease, transform .1s ease;
+    }
+    #btnImage:hover  { background: #E3D4B8; }
+    #btnImage:active { transform: scale(.94); }
   </style>
 </head>
 <body>
@@ -759,7 +833,10 @@
     <main id="messages"></main>
 
     <footer>
+      <div class="image-preview" id="imagePreview" hidden></div>
       <div class="input-box">
+        <button id="btnImage" type="button" title="添加图片（也可以直接 Ctrl+V 粘贴）">🖼</button>
+        <input type="file" id="fileInput" accept="image/*" multiple hidden>
         <textarea id="input" rows="1" placeholder="输入消息，Enter 发送，Shift+Enter 换行"></textarea>
         <button id="stop" title="停止生成"><span class="stop-icon"></span></button>
         <button id="send" disabled title="发送">➤</button>
@@ -776,6 +853,14 @@
     const sendBtn = document.getElementById("send");
     const stopBtn = document.getElementById("stop");
     const sessionListEl = document.getElementById("sessionList");
+    const fileInputEl = document.getElementById("fileInput");
+    const imagePreviewEl = document.getElementById("imagePreview");
+    const btnImageEl = document.getElementById("btnImage");
+
+    // 待发送图片：{ file: File, url: 本地预览地址 }。选文件/粘贴进来只放这里（不传），
+    // 点发送时才 POST /images 上传；清空/移除时 revoke 掉 object URL。
+    let pendingImages = [];
+    let sendInFlight = false;   // 发送流程（上传图片 → 首次请求）进行中，防连点
 
     // ── 多会话 ──────────────────────────────────────────────────────
     // 会话元数据（当前会话 + 侧边栏列表）与每会话的消息快照分两个 key 存：
@@ -863,14 +948,31 @@
       }
     }
 
-    // 用户消息：纯文本。rowId 为该轮在 conversation_history 的行 id（可空：欢迎语/未落库）
-    function renderUserBubble(text, rowId) {
+    // 用户消息：文字 + 可选图片缩略图。rowId 为该轮在 conversation_history 的行 id（可空：
+    // 欢迎语/未落库）。文字单独包一层 .bubble-text：修改/重新生成要用 textContent 取回
+    // 原文，图片节点不掺在里面才不会把图片当文字（也方便保留图片节点）。
+    function renderUserBubble(text, rowId, images) {
       const row = document.createElement("div");
       row.className = "row user";
       if (rowId != null) row.dataset.rowId = String(rowId);
       const bubble = document.createElement("div");
       bubble.className = "bubble";
-      bubble.textContent = text;
+      const textEl = document.createElement("div");
+      textEl.className = "bubble-text";
+      textEl.textContent = text;
+      bubble.appendChild(textEl);
+      if (Array.isArray(images) && images.length) {
+        const imgs = document.createElement("div");
+        imgs.className = "bubble-images";
+        for (const name of images) {
+          const img = document.createElement("img");
+          img.src = API_BASE_URL + "/images/" + encodeURIComponent(name);
+          img.alt = "图片";
+          img.loading = "lazy";
+          imgs.appendChild(img);
+        }
+        bubble.appendChild(imgs);
+      }
       row.appendChild(bubble);
       messagesEl.appendChild(row);
       scrollToBottom();
@@ -942,6 +1044,29 @@
       return { card, res, subHost };
     }
 
+    // 思维导图工具（MCP markmap）的结果是 JSON：{"htmlFilePath": "...", "filePath": "..."}。
+    // 路径是服务器上的绝对路径，用户点不到；换成 /mindmaps/<文件名> 的 iframe 嵌在
+    // 工具卡下面，直接就能看到可交互的导图。只在 markdown_to_mindmap 的结果上做。
+    function attachMindmap(resEl, name, payload) {
+      if (!resEl || String(name || "") !== "markdown_to_mindmap") return;
+      const card = resEl.closest(".tool-card");
+      if (!card || card.querySelector(".mindmap-frame")) return;   // 幂等：一张卡只嵌一次
+      const raw = payload == null ? "" : String(payload);
+      let file = "";
+      try {
+        const obj = JSON.parse(raw);
+        file = (obj && (obj.htmlFilePath || obj.filePath)) || "";
+      } catch (e) { /* 非 JSON 就当没有，不硬猜 */ }
+      if (!file) return;
+      const base = String(file).split(/[\\/]/).pop();
+      if (!base) return;
+      const frame = document.createElement("iframe");
+      frame.className = "mindmap-frame";
+      frame.src = API_BASE_URL + "/mindmaps/" + encodeURIComponent(base);
+      frame.title = "思维导图";
+      card.appendChild(frame);
+    }
+
     // 思考面板（默认折叠），返回可累积文本的 body。
     function buildThinkPanel(parent, label) {
       const panel = document.createElement("details");
@@ -999,7 +1124,10 @@
             (e.tool_call_id ? byId.get(e.tool_call_id) : null) || noId.shift() || null;
           // 卡片显示：read_file 优先全文(full_text，已归一/兜底)，老数据回退 output。
           // 与实时 onEvent 的 tool_result 分支用同一 displayToolPayload → 还原与实时一致。
-          if (slot) slot.res.textContent = displayToolPayload(e);
+          if (slot) {
+            slot.res.textContent = displayToolPayload(e);
+            attachMindmap(slot.res, e.name, displayToolPayload(e));
+          }
           // 刷新一致性：子 agent 的痕迹只以 sub_session_id 这条链接存在父的 trace 里
           // （它的推理/工具/答案全在另一个会话）。在这里把折叠块重建出来，内容等用户
           // 展开时再去拉——不这么做，刷新后子 agent 那块就凭空消失了。
@@ -1205,11 +1333,12 @@
       return row;
     }
 
-    // 新增用户消息：渲染 + 记入本地历史并落盘
-    function addUserMessage(text) {
+    // 新增用户消息：渲染 + 记入本地历史并落盘。images 是服务器上的文件名列表（可空）
+    function addUserMessage(text, images) {
       const entry = { role: "user", text: text };
+      if (Array.isArray(images) && images.length) entry.images = images.slice();
       chatLog.push(entry);
-      bindLogEntry(renderUserBubble(text), entry);
+      bindLogEntry(renderUserBubble(text, null, entry.images), entry);
       saveHistory();
     }
 
@@ -1250,7 +1379,10 @@
       const bubble = userRow.querySelector(".bubble");
       if (!rowId || !bubble) return;
 
-      const original = bubble.textContent;
+      const original = (bubble.querySelector(".bubble-text") || bubble).textContent;
+      // 这一轮的图片：存在 chatLog 条目上（发送/加载时已带上），重发时原样透传
+      const rowEntry = userRow._logEntry;
+      const images = rowEntry && Array.isArray(rowEntry.images) ? rowEntry.images.slice() : [];
 
       const box = document.createElement("div");
       box.className = "edit-box";
@@ -1273,7 +1405,9 @@
       box.appendChild(ta);
       box.appendChild(actions);
 
-      bubble.textContent = "";                     // 清掉原文本，气泡变编辑容器
+      // 把原内容（文字节点 + 图片节点）收起来，等取消时原样还回去；气泡临时变编辑容器
+      const savedNodes = Array.from(bubble.childNodes);
+      bubble.innerHTML = "";
       bubble.appendChild(box);
 
       const fit = () => {
@@ -1285,7 +1419,8 @@
       ta.setSelectionRange(ta.value.length, ta.value.length);   // 光标落到末尾，改起来顺手
 
       function close() {
-        bubble.textContent = original;             // 原样还原，未提交则什么都没变
+        bubble.innerHTML = "";
+        savedNodes.forEach((n) => bubble.appendChild(n));   // 原样还原（含图片），未提交则什么都没变
         followBottomIfNeeded();
       }
       function confirm() {
@@ -1296,7 +1431,8 @@
           session_id: currentSessionId,
           row_id: rowId,
           message: text,
-        }, text);
+          images: images,
+        }, text, images);
       }
 
       ta.addEventListener("input", fit);
@@ -1316,22 +1452,26 @@
       const userRow = prevUserRow(aiRowEl);
       const bubble = userRow && userRow.querySelector(".bubble");
       if (!rowId || !bubble) return;
-      const text = bubble.textContent.trim();
+      const text = (bubble.querySelector(".bubble-text") || bubble).textContent.trim();
+      const rowEntry = userRow._logEntry;
+      const images = rowEntry && Array.isArray(rowEntry.images) ? rowEntry.images.slice() : [];
       // message 是可选的：后端优先用库里那一轮的原文（前端这份只用来重画用户气泡）
+      // 图片同理以库里存的那份为准（main.py 的 /chat/regenerate 自己查 fetch_turn_images）
       resendTurn(userRow, "/chat/regenerate", {
         session_id: currentSessionId,
         row_id: rowId,
         message: text,
-      }, text);
+        images: images,
+      }, text, images);
     }
 
     // 回退重跑的公共落点：切掉本地该轮及其之后 → 重画用户气泡 → 打新的一轮流
     // 事件流与 /chat/stream 完全一致，区别只在端点（后端先在库里回退再入图）。
-    function resendTurn(userRowEl, url, body, text) {
+    function resendTurn(userRowEl, url, body, text, images) {
       if (streaming) return;
       clearSendQueue();                      // 回退重发会截断该轮之后的 DOM，排队的行正好在里头
       truncateFromTurn(userRowEl);
-      addUserMessage(text);
+      addUserMessage(text, images);
       setSending(true);
       showTyping();
       try {
@@ -1366,7 +1506,7 @@
     // m 就是 chatLog 里的那个对象本身，直接与 DOM 行互绑（见 bindLogEntry）。
     function restoreLogEntry(m) {
       if (!m || !m.role || typeof m.text !== "string") return;
-      if (m.role === "user") bindLogEntry(renderUserBubble(m.text, m.rowId), m);
+      if (m.role === "user") bindLogEntry(renderUserBubble(m.text, m.rowId, m.images), m);
       else if (m.role === "ai") bindLogEntry(renderStoredAiEntry(m), m);
     }
 
@@ -1393,7 +1533,12 @@
         const u = (r.user_message || "").trim();
         const a = (r.assistant_message || "").trim();
         const rowId = typeof r.id === "number" ? r.id : null;
-        if (u) entries.push({ role: "user", text: u, rowId: rowId });
+        const imgs = Array.isArray(r.images) ? r.images : [];
+        if (u || imgs.length) {
+          const userEntry = { role: "user", text: u, rowId: rowId };
+          if (imgs.length) userEntry.images = imgs;
+          entries.push(userEntry);
+        }
         if (a) {
           // 后端 process_trace 的 full_text 可能超长：写进本地快照前统一截断，
           // 展示/落盘同一份截断副本（capTrace 幂等，DB 原样不受影响）。
@@ -1919,6 +2064,7 @@
       renderSessionList();
       inputEl.value = "";
       autoResize();
+      clearPendingImages();      // 上一会话里选了没发的图不跟到新会话
       updateSendState();
       renderStoredAiEntry({ text: "你好呀，有什么想聊的吗？" });
       inputEl.focus();
@@ -2153,7 +2299,7 @@
     }
 
     function updateSendState() {
-      sendBtn.disabled = inputEl.value.trim().length === 0;
+      sendBtn.disabled = inputEl.value.trim().length === 0 && pendingImages.length === 0;
     }
     function autoResize() {
       inputEl.style.height = "auto";
@@ -2230,15 +2376,15 @@
     let sendQueue = [];
     let sendQueueSid = null;
 
-    function enqueueUserMessage(text) {
-      const rowEl = renderUserBubble(text);
+    function enqueueUserMessage(text, images) {
+      const rowEl = renderUserBubble(text, null, images);
       rowEl.classList.add("queued");
       rowEl.dataset.queued = "1";
       const tag = document.createElement("div");
       tag.className = "queued-tag";
       tag.textContent = "待发送";
       rowEl.insertBefore(tag, rowEl.firstChild);
-      sendQueue.push({ text, rowEl });
+      sendQueue.push({ text, images: images || [], rowEl });
     }
 
     function clearSendQueue() {
@@ -2261,10 +2407,11 @@
         if (tag) tag.remove();
       }
       const entry = { role: "user", text: item.text };
+      if (item.images && item.images.length) entry.images = item.images.slice();
       chatLog.push(entry);
       bindLogEntry(rowEl, entry);
       saveHistory();
-      return { text: item.text, rowEl };
+      return { text: item.text, images: entry.images || [], rowEl };
     }
 
     // 当前轮收尾时调用：有排队就立刻接上下一轮，返回 true 表示「已经接着跑了」——
@@ -2278,7 +2425,7 @@
       if (!next) return false;
       showTyping();
       try {
-        startAiStream(next.text);
+        startAiStream(next.text, next.images.length ? { images: next.images } : undefined);
       } catch (err) {
         hideTyping();
         showError("请求失败，请确认后端已启动：" + err.message);
@@ -2544,7 +2691,10 @@
             const cid = d && d.tool_call_id;
             const slot = (cid && turn.pendingCards.get(cid)) || turn.pendingNoId.shift() || null;
             if (cid) turn.pendingCards.delete(cid);
-            if (slot) slot.res.textContent = displayToolPayload(d);
+            if (slot) {
+              slot.res.textContent = displayToolPayload(d);
+              attachMindmap(slot.res, d && d.name, displayToolPayload(d));
+            }
             // 子 agent 一个事件都没推（极快或直接失败）时折叠块还没建：这里补一个，
             // 展开时才去拉它的过程，别让「有子会话」这件事在界面上消失。
             if (subSid && slot && cid && !turn.subBlocks.has(cid)) {
@@ -2748,7 +2898,11 @@
 
       const ctrl = streamRead(
         API_BASE_URL + ((req && req.url) || "/chat/stream"),
-        (req && req.body) || { message: text, session_id: currentSessionId },
+        (req && req.body) || {
+          message: text,
+          session_id: currentSessionId,
+          images: (req && req.images) || [],
+        },
         {
           event: onEvent,
           done: handleDone,
@@ -2785,48 +2939,148 @@
     }
 
     async function sendMessage() {
+      if (sendInFlight) return;   // 图片上传/首次请求还在路上，防连点发两遍
       const text = inputEl.value.trim();
-      if (!text) return;
+      const files = pendingImages.map((p) => p.file);
+      if (!text && !files.length) return;   // 只有文字或只有图都能发，全空才不发
 
-      // ── 生成中的发送 = 排队，不是并发 ────────────────────────────────
-      // 为什么不真并发：后端的 thread 键就是 session_id（main.py 的 run_config），
-      // 同一会话跑两张图会共用同一个 checkpoint thread——后一张会读到前一张还没写完
-      // 的中间态，甚至互相覆盖，第二句直接「看不见你刚说的话」。所以这里串行化：
-      // 消息先上屏排着，当前这轮收尾时由 drainSendQueue 接着发。
-      // 另外前端渲染也只有**一份** turn 状态（streaming/activeAbort 都是单例），
-      // 真并发会立刻把两轮的事件流搅在一起。一句一句来，好处是每一轮都干净。
-      if (streaming) {
-        // 队列归属当前这轮所属的会话。正常情况下 sendQueueSid 已经是它（第一轮开始
-        // 时就记下了）；这里兜住异常，保证不会出现「没有归属者」的孤儿队列。
-        if (sendQueueSid === null) sendQueueSid = currentSessionId;
-        enqueueUserMessage(text);
+      sendInFlight = true;
+      try {
+        // 图片先上传换文件名：模型要的是 /images/<名字> 对应的这张图，气泡缩略图也用它。
+        // 上传失败就整体不发，输入框里的字和预览图都留着，让用户可以直接再试一次。
+        let images = [];
+        if (files.length) {
+          try {
+            images = await uploadImages(files);
+          } catch (err) {
+            showError("图片上传失败：" + (err && err.message ? err.message : err));
+            return;
+          }
+          clearPendingImages();
+        }
+
+        // ── 生成中的发送 = 排队，不是并发 ────────────────────────────────
+        // 为什么不真并发：后端的 thread 键就是 session_id（main.py 的 run_config），
+        // 同一会话跑两张图会共用同一个 checkpoint thread——后一张会读到前一张还没写完
+        // 的中间态，甚至互相覆盖，第二句直接「看不见你刚说的话」。所以这里串行化：
+        // 消息先上屏排着，当前这轮收尾时由 drainSendQueue 接着发。
+        // 另外前端渲染也只有**一份** turn 状态（streaming/activeAbort 都是单例），
+        // 真并发会立刻把两轮的事件流搅在一起。一句一句来，好处是每一轮都干净。
+        if (streaming) {
+          // 队列归属当前这轮所属的会话。正常情况下 sendQueueSid 已经是它（第一轮开始
+          // 时就记下了）；这里兜住异常，保证不会出现「没有归属者」的孤儿队列。
+          if (sendQueueSid === null) sendQueueSid = currentSessionId;
+          enqueueUserMessage(text, images);
+          inputEl.value = "";
+          autoResize();
+          updateSendState();
+          return;
+        }
+
+        ensureSessionForSend(text);    // 新会话在首条消息时登记进侧边栏（纯图时沿用后端同一规则：空文本 → 新会话）
+        addUserMessage(text, images);         // 用户消息立即上屏 + 记入本地
+        sendQueueSid = currentSessionId;
         inputEl.value = "";
         autoResize();
-        updateSendState();
-        return;
-      }
+        setSending(true);
 
-      ensureSessionForSend(text);    // 新会话在首条消息时登记进侧边栏
-      addUserMessage(text);          // 用户消息立即上屏 + 记入本地
-      sendQueueSid = currentSessionId;
-      inputEl.value = "";
-      autoResize();
-      setSending(true);
-
-      showTyping();                  // 先显示加载动画，首帧到达即被真实气泡替换
-      try {
-        startAiStream(text);
-      } catch (err) {
-        hideTyping();
-        showError("请求失败，请确认后端已启动：" + err.message);
-        setSending(false);
-        inputEl.focus();
+        showTyping();                  // 先显示加载动画，首帧到达即被真实气泡替换
+        try {
+          startAiStream(text, images.length ? { images: images } : undefined);
+        } catch (err) {
+          hideTyping();
+          showError("请求失败，请确认后端已启动：" + err.message);
+          setSending(false);
+          inputEl.focus();
+        }
+      } finally {
+        sendInFlight = false;
       }
     }
 
     // 页面离开时中止在途 SSE（服务端随之取消后台图任务）
     window.addEventListener("beforeunload", () => {
       if (activeAbort) activeAbort.abort();
+    });
+
+    // ── 图片：选文件 / Ctrl+V 粘贴 → 输入框上方的预览条 → 发送时上传 ──
+    // 选进来的图先只在浏览器里（本地预览 object URL），点发送才 POST /images 换文件名；
+    // 上传回来的名字随消息一起发，后端存库、还原历史、喂给模型用的都是它。
+    function renderPendingImages() {
+      imagePreviewEl.innerHTML = "";
+      for (const item of pendingImages) {
+        const chip = document.createElement("div");
+        chip.className = "img-chip";
+        const img = document.createElement("img");
+        img.src = item.url;
+        img.alt = "待发送图片";
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.textContent = "×";
+        btn.title = "移除这张图";
+        btn.addEventListener("click", () => removePendingImage(item));
+        chip.appendChild(img);
+        chip.appendChild(btn);
+        imagePreviewEl.appendChild(chip);
+      }
+      imagePreviewEl.hidden = pendingImages.length === 0;
+    }
+
+    function addPendingFiles(files) {
+      for (const f of files || []) {
+        if (!f || !f.type || !f.type.startsWith("image/")) continue;
+        pendingImages.push({ file: f, url: URL.createObjectURL(f) });
+      }
+      renderPendingImages();
+      updateSendState();
+    }
+
+    function removePendingImage(item) {
+      const i = pendingImages.indexOf(item);
+      if (i < 0) return;
+      pendingImages.splice(i, 1);
+      URL.revokeObjectURL(item.url);
+      renderPendingImages();
+      updateSendState();
+    }
+
+    function clearPendingImages() {
+      for (const item of pendingImages) URL.revokeObjectURL(item.url);
+      pendingImages = [];
+      renderPendingImages();
+      updateSendState();
+    }
+
+    // 上传这一批图片，返回服务器上的文件名列表（POST /images 的响应）
+    async function uploadImages(files) {
+      const fd = new FormData();
+      for (const f of files) fd.append("files", f);
+      const resp = await fetch(API_BASE_URL + "/images", { method: "POST", body: fd });
+      if (!resp.ok) throw new Error("HTTP " + resp.status);
+      const data = await resp.json();
+      return (data && Array.isArray(data.images)) ? data.images : [];
+    }
+
+    btnImageEl.addEventListener("click", () => fileInputEl.click());
+    fileInputEl.addEventListener("change", () => {
+      addPendingFiles(fileInputEl.files);
+      fileInputEl.value = "";   // 清掉选择，同一张图还能再选一次
+    });
+    // Ctrl+V 贴图：剪贴板里带图片文件就接住（不带图的普通文字粘贴照常走浏览器默认行为）
+    inputEl.addEventListener("paste", (e) => {
+      const cd = e.clipboardData;
+      if (!cd) return;
+      const files = [];
+      for (const item of cd.items || []) {
+        if (item && item.kind === "file" && item.type && item.type.startsWith("image/")) {
+          const f = item.getAsFile();
+          if (f) files.push(f);
+        }
+      }
+      if (files.length) {
+        e.preventDefault();
+        addPendingFiles(files);
+      }
     });
 
     // Enter 发送 / Shift+Enter 换行

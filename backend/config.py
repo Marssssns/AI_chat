@@ -465,6 +465,12 @@ WRITE_MAX_CHARS = int(os.getenv("WRITE_MAX_CHARS", "100000"))
 # 正文本身已落盘，trace 只是过程记录；原样入库会灌爆 DB/SSE/前端 localStorage/压缩提示词。
 WRITE_TRACE_CONTENT_CAP = int(os.getenv("WRITE_TRACE_CONTENT_CAP", "500"))
 
+# 用户发来的图片存这里（POST /images 落盘、/images/<name> 供前端访问）。
+# 与写工具的输出目录分开：图片是聊天输入，不是模型能改的文件。
+IMAGE_DIR = os.getenv(
+    "IMAGE_DIR", str(Path(__file__).resolve().parent.parent / "ai_images")
+)
+
 # ── MCP 文件编辑（官方 filesystem server，Node 子进程）──────────────────
 # write_file 现在只负责新建文件，已有的文件要改一句就得整篇重写——那正是这个工具要补的：
 # 给出文件里的一段原文当锚点，换成新内容；新内容多几行就是插入，newText 为空就是删除。
@@ -530,6 +536,37 @@ WEB_SEARCH_ALLOWED_TOOLS = os.getenv("WEB_SEARCH_ALLOWED_TOOLS", "search,fetchWe
 WEB_SEARCH_ALLOWED_TOOL_SET = frozenset(
     s.strip() for s in WEB_SEARCH_ALLOWED_TOOLS.split(",") if s.strip()
 ) or frozenset({"search", "fetchWebContent"})
+
+# ── MCP 思维导图（markmap-mcp-server，Node 子进程）──────────────────────
+# 模型给一份 Markdown，这个工具把它变成一张可缩放的交互式思维导图（HTML），
+# 前端在聊天里用 iframe 展示。与 web-search 同为**可选增量能力**：连不上只记警告、不阻止启动。
+# 首次使用前先装依赖（package.json 在 vendor/mcp-mindmap，已入库）：
+#   npm install --prefix vendor/mcp-mindmap --omit=dev
+MCP_MINDMAP_ENABLED = os.getenv("MCP_MINDMAP_ENABLED", "1") == "1"
+# 同 WEB_SEARCH_NODE_BIN：Windows 上用 node 可执行文件 + 绝对路径 index.js，不能走 npx/.CMD。
+MINDMAP_NODE_BIN = os.getenv("MINDMAP_NODE_BIN", shutil.which("node") or "node")
+MINDMAP_SERVER_ENTRY = os.getenv(
+    "MINDMAP_SERVER_ENTRY",
+    str(
+        Path(__file__).resolve().parent.parent
+        / "vendor"
+        / "mcp-mindmap"
+        / "node_modules"
+        / "@jinzcdev"
+        / "markmap-mcp-server"
+        / "build"
+        / "index.js"
+    ),
+)
+# 导图 HTML 的输出目录；前端通过 /mindmaps/<name> 访问。
+MINDMAP_OUTPUT_DIR = os.getenv(
+    "MINDMAP_OUTPUT_DIR", str(Path(__file__).resolve().parent.parent / "ai_mindmaps")
+)
+# 只暴露 markdown_to_mindmap 一个工具（list/get/cleanup 是给 CLI 用的管理工具，模型不需要）。
+MINDMAP_ALLOWED_TOOLS = os.getenv("MINDMAP_ALLOWED_TOOLS", "markdown_to_mindmap")
+MINDMAP_ALLOWED_TOOL_SET = frozenset(
+    s.strip() for s in MINDMAP_ALLOWED_TOOLS.split(",") if s.strip()
+) or frozenset({"markdown_to_mindmap"})
 
 # ── 网页渲染抓取（agent-browser 无头 Chromium，进程内工具）──────────────
 # 专治「静态抓取只拿到空壳」的 SPA 页面：真正执行页面 JS 后再读渲染结果。

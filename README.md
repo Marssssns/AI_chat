@@ -86,6 +86,7 @@ copy .env.example .env
 |---|---|---|
 | 写文件（`write_file`，只新建） | 模型没法新建文件 | 把 [markdown-writer-mcp](https://github.com/robertbagge/markdown-writer-mcp) 源码放回 `vendor/markdown-writer-mcp/`，`go build -o bin/markdown-writer-mcp.exe ./cmd/markdown-writer-mcp` |
 | 文件内部编辑（`edit_file`） | 已有文件改不了，只能新建 | `npm install --prefix vendor/mcp-filesystem --omit=dev @modelcontextprotocol/server-filesystem@2.4.3`（需要 Node ≥24） |
+| 思维导图（`markdown_to_mindmap`） | 模型不能把大纲画成导图 | `npm install --prefix vendor/mcp-mindmap --omit=dev @jinzcdev/markmap-mcp-server@0.2.0`（需要 Node ≥20） |
 | 联网搜索（`search` / `fetchWebContent`） | 没有搜索工具 | 放回 `vendor/open-websearch/` 的 `package.json`，`npm install --prefix vendor/open-websearch --omit=dev` |
 | 时间/抓 URL（官方 MCP 参考服务器） | 模型没有时间感知 | 放回 `vendor/mcp-servers/`（[官方仓库](https://github.com/modelcontextprotocol/servers)），再 `pip install tzlocal markdownify readabilipy protego` |
 | 网页渲染抓取 | 抓不到全靠 JS 渲染的 SPA 页面 | `npm install -g agent-browser` |
@@ -99,6 +100,11 @@ copy .env.example .env
 AI 回复气泡**外**的右下角有「修改 / 重新生成」两个按钮（平时淡显，悬停该轮变亮）——
 修改＝就地编辑这一轮你发的那条消息，重新生成＝输入不变重答一次，两者都会把该轮及其之后的历史作废重来。
 生成期间输入框右侧的**发送按钮会变成暂停按钮**：暂停＝优雅取消本轮（不落库、不可续跑）。
+
+输入框左侧的 🖼 按钮可以选图片，也可以直接在输入框里按 Ctrl+V 粘贴剪贴板里的图片（可多张，
+发送前在输入框上方预览、点 × 移除）。图片随消息发给模型（主模型能看图），也存进这一轮历史——
+刷新后缩略图还在，下一轮追问「刚才那张图」也还认得出。图片文件存在 `IMAGE_DIR`（默认项目根目录下
+的 `ai_images/`），网页经 `/images/<文件名>` 引用；纯用图片不带字也能发。
 
 会话列表里每条会话都能点「⇄」设置**通道（共享记忆）**：勾上的来源会话，它那边聊过的内容会并进
 当前会话的上下文。默认什么都不共享——这一版起外部通道不再自动注入，每条会话都要自己勾一次。
@@ -141,6 +147,12 @@ AI 回复气泡**外**的右下角有「修改 / 重新生成」两个按钮（�
 ```
 → `{ "response": "……找到了。你当时记下的解决要点是这样的…" }`
 AI 会按需调用 `retrieve_memory` 工具检索长期记忆并在回答中引用来源/主题。
+
+**`POST /images`** —— 上传聊天图片（multipart，字段名 `files`，可多个）
+
+→ `{ "images": ["<随机名>.png", …] }`。把返回的文件名放进 `/chat` 或 `/chat/stream` 的
+`images` 数组里随消息发送；`/history` 每行也带一个 `images`（该轮用户发的图）。图片文件存在
+`IMAGE_DIR`，网页经 `GET /images/<文件名>` 取；思维导图 HTML 经 `GET /mindmaps/<文件名>` 取。
 
 **`POST /store-memory`** —— 手动存入长期记忆
 
@@ -391,6 +403,18 @@ checkpointer 持久化图状态，代价远大于收益）；被暂停的一轮�
 拒绝、模型只看到一句英文错误）。`edit_file` 走的是同一个门：模型给相对文件名时，主进程先解析成
 绝对路径再交给 Node 子进程，两道门落在同一个目录上。
 单次写入超 `WRITE_MAX_CHARS` **拒绝而非截断**（截断会静默写出半份文件）。
+
+### 思维导图（MCP 子进程）
+
+`@jinzcdev/markmap-mcp-server`（Node，MIT）把 Markdown 大纲转成交互式 HTML。单独一个
+`MultiServerMCPClient`（理由同文件工具那套），只摘 `markdown_to_mindmap` 一个工具；同包的
+`list_mindmaps` / `get_mindmap` / `cleanup_mindmaps` 不给模型。启动时给子进程传三个环境变量：
+`MARKMAP_OPEN=never`（服务端弹浏览器没人看得见）、`MARKMAP_RETURN_MODE=path`（只回路径 JSON，
+不回整份 HTML）、`MARKMAP_OFFLINE=true`（把 d3 / markmap 资源内联进 HTML，断网也能打开）。
+导图写到 `MINDMAP_OUTPUT_DIR`（默认项目根下的 `ai_mindmaps/`），网页经 `/mindmaps/<文件名>` 提供。
+工具结果里带 `htmlFilePath`；聊天页在工具卡下按这个文件名嵌一块 `.mindmap-frame` 的 iframe
+（实时的 `tool_result` 与历史重放两处都过 `attachMindmap`，同一张卡只嵌一次）。缺依赖只记警告、
+不阻止启动（同其它可选 MCP 能力）。
 
 ### 网页渲染抓取（进程内工具，不是 MCP）
 

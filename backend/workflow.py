@@ -58,6 +58,7 @@ RECENT_ROUNDS_KEEP 轮以外的全部轮次」交给 LLM 归纳成新摘要（�
 """
 
 import asyncio
+import base64
 import functools
 import json
 import logging
@@ -92,10 +93,12 @@ from backend.config import (
     HISTORY_REASONING_CAP,
     HISTORY_TOOL_CAP,
     HISTORY_TOOL_RESULT_CAP,
+    IMAGE_DIR,
     MCP_FILE_READER_ENABLED,
     MCP_FILE_READER_MODULE,
     MCP_FILESYSTEM_EDIT_ENABLED,
     MCP_MARKDOWN_WRITER_ENABLED,
+    MCP_MINDMAP_ENABLED,
     MCP_OFFICIAL_SERVERS_ENABLED,
     MCP_SERVERS_DIR,
     MCP_TIME_LOCAL_TIMEZONE,
@@ -110,6 +113,10 @@ from backend.config import (
     WEB_SEARCH_PROXY_URL,
     WEB_SEARCH_SERVER_ENTRY,
     WEB_SEARCH_USE_PROXY,
+    MINDMAP_ALLOWED_TOOL_SET,
+    MINDMAP_NODE_BIN,
+    MINDMAP_OUTPUT_DIR,
+    MINDMAP_SERVER_ENTRY,
     MAX_TOOL_ROUNDS,
     MODEL_NAME,
     MODEL_REASONING_EFFORT,
@@ -445,6 +452,57 @@ def _str(value) -> str:
     return value if isinstance(value, str) else ("" if value is None else str(value))
 
 
+# 图片扩展名 → MIME。模型只认 data URL 里的 MIME，不认文件扩展名；表外的按 png 兜底
+# （选文件/粘贴进来的图片绝大多数是这几种；没讨论过的格式不做拒绝）。
+_IMAGE_MIME_BY_SUFFIX = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+    ".bmp": "image/bmp",
+}
+
+
+def _user_content(text: str, image_names: list | None):
+    """把「用户说的话 + 这轮的图片」组装成模型侧 content。
+
+    没有图时原样返回 text（老的纯字符串路径，一字不变）；有图时返回 OpenAI 兼容的
+    content-block 列表：一条 text 块 + 每张图一条 image_url 块（data URL）。
+    为什么不把图片路径直接给模型：它读不了本地文件，视觉输入必须是图像块。
+
+    文件名只接受「光秃秃的名字」（不含路径分隔符）：这些名字从请求体里来，
+    后端拿它拼 IMAGE_DIR 下的路径，放行 ../ 等于让请求方指定读哪个文件。
+    读不到（文件被删/名字不对）就跳过这张并记 warning——少一张图还能聊，
+    整轮组装失败就什么都没了。
+    """
+    names = [
+        n
+        for n in (image_names or [])
+        if isinstance(n, str) and n and Path(n).name == n
+    ]
+    blocks: list = []
+    for name in names:
+        path = Path(IMAGE_DIR) / name
+        try:
+            raw = path.read_bytes()
+        except OSError:
+            logger.warning("[图片] 读不到本轮图片，已跳过：%s", name)
+            continue
+        mime = _IMAGE_MIME_BY_SUFFIX.get(path.suffix.lower(), "image/png")
+        encoded = base64.b64encode(raw).decode("ascii")
+        blocks.append(
+            {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{encoded}"}}
+        )
+    if not blocks:
+        return text
+    content: list = []
+    if text:
+        content.append({"type": "text", "text": text})
+    content.extend(blocks)
+    return content
+
+
 def _group_scene_block(session_id) -> str:
     """群聊场合说明：session_id 以 QQ_GROUP_SESSION_ID 开头时返回，其余返回空串。
 
@@ -608,6 +666,7 @@ class ChatState(TypedDict):
     """
 
     user_message: str      # 用户本次输入
+    images: list           # 本轮用户发的图片文件名（/images/ 下，见 main.upload_images）
     session_id: str        # 本轮所属会话，决定历史检索范围与落库归属
     dialogue: list         # 跨轮对话正文：[persona]+历史+当前 user（prepare 一次组装）
     tool_ctx: list         # 仅当轮工具往返（BaseMessage），初值 []
@@ -1476,7 +1535,14 @@ async def prepare_context(
         # 会话标记只打在用户输入上：_native_turn 产出的 assistant(tool_calls) 消息 content
         # 可能是空的，往里塞前缀纯属噪声；而每条外来轮次都以带标记的用户输入开头，归属
         # 已经够清楚。旧行可能压根没有 user_message，此时就只剩一条 assistant，不加标记。
-        dialogue.append(HumanMessage(content=f"[{label}] {user}" if label and user else user))
+        # 本会话自己发的图按存下的文件名还原成多模态块（下一轮追问「刚才那张图」还认得出）；
+        # 外来会话行本来就不含用户输入，只带标记文字，不带图。
+        if label and user:
+            dialogue.append(HumanMessage(content=f"[{label}] {user}"))
+        else:
+            dialogue.append(
+                HumanMessage(content=_user_content(user, None if label else row.get("images")))
+            )
         # 按**有没有标记**分流还原方式：有标记的就是共享来的外来行，只用 _visible_turn 出
         # 两条纯文本（不带工具轨迹、不带推理）；本会话自己的行（label 为空）走 _native_turn
         # 全量原生还原，逐字不变。外来行既然不带 tool_calls，跨会话撞 tool_call id 的问题
@@ -1558,18 +1624,21 @@ async def prepare_context(
     elif cards_block:
         # 资料卡和主人这句话放进同一条 HumanMessage：多插一条同角色消息，各家 API 对
         # 连续同角色消息的合并规则不一致，而分清楚「哪段是资料、哪段是他说的」只要
-        # 一个显眼的分隔就够。
+        # 一个显眼的分隔就够。带图时图片块接在这段文字后面（同一轮）。
         dialogue.append(
             HumanMessage(
-                content=(
+                content=_user_content(
                     f"{cards_block}\n\n"
                     "【主人本轮说的话】\n"
-                    f"{state['user_message']}"
+                    f"{state['user_message']}",
+                    state.get("images"),
                 )
             )
         )
     else:
-        dialogue.append(HumanMessage(content=state["user_message"]))
+        dialogue.append(
+            HumanMessage(content=_user_content(state["user_message"], state.get("images")))
+        )
 
     # 线上兜底：每一行还原时已各自校验过，这里再对整条请求验一次——跨行 id 串味、日后
     # 新增的拼接逻辑都只会在这一层露头。真报出来就是 400 前夜的信号，用 error 级别。
@@ -2152,6 +2221,7 @@ def store_context(
             think_content=_trace_think_text(trace),
             tool_output=_trace_tool_text(trace),
             file_refs=_trace_file_refs(trace),
+            images=state.get("images") or None,
         )
     except Exception:
         if not best_effort:
@@ -2752,6 +2822,70 @@ async def _load_web_search_tools() -> list:
     return allowed
 
 
+async def _load_mindmap_tools() -> list:
+    """连接 markmap-mcp-server，返回把 Markdown 画成思维导图的工具。
+
+    return: list —— 就绪时返回白名单内的工具（默认只有 markdown_to_mindmap）；
+            未就绪返回 []（调用方直接 += 即可）
+
+    与 _load_web_search_tools 同属可选增量能力：连不上只记警告、不让启动失败。
+    只摘 markdown_to_mindmap 一个：这个包另外还带 list/get/cleanup 三个管理工具
+    （给命令行用户看的），模型不需要翻旧图、更不该有删导图的入口。
+
+    子进程环境变量（见 vendor/mcp-mindmap 的 README）：
+      MARKMAP_DIR         导图 HTML 落盘目录（前端经 /mindmaps/<名字> 访问，见 main.py）
+      MARKMAP_OPEN=never  不调系统浏览器——服务端弹窗没人看得到，还会挂住进程
+      MARKMAP_RETURN_MODE=path  只回路径 JSON，不回整份 HTML（整份会灌爆工具结果）
+      MARKMAP_OFFLINE=true  把 d3/markmap 资源内联进 HTML，断网也打得开
+    """
+    project_root = Path(__file__).resolve().parent.parent
+    Path(MINDMAP_OUTPUT_DIR).mkdir(parents=True, exist_ok=True)
+    try:
+        client = MultiServerMCPClient(
+            {
+                "mindmap": {
+                    # 同 web-search：必须 node 可执行文件 + 绝对路径 index.js，
+                    # Windows 上不能走 npx/.CMD。
+                    "command": MINDMAP_NODE_BIN,
+                    "args": [MINDMAP_SERVER_ENTRY],
+                    "cwd": str(project_root),
+                    "transport": "stdio",
+                    "env": {
+                        "MARKMAP_DIR": MINDMAP_OUTPUT_DIR,
+                        "MARKMAP_OPEN": "never",
+                        "MARKMAP_RETURN_MODE": "path",
+                        "MARKMAP_OFFLINE": "true",
+                        "PYTHONUNBUFFERED": "1",
+                    },
+                }
+            },
+            handle_tool_errors=False,
+        )
+        tools = await client.get_tools()
+    except Exception:
+        logger.warning(
+            "markmap-mcp-server 未就绪，本次不提供思维导图能力。请先安装依赖："
+            "npm install --prefix vendor/mcp-mindmap --omit=dev；"
+            "或设 MCP_MINDMAP_ENABLED=0 显式关闭。",
+            exc_info=True,
+        )
+        return []
+
+    allowed = [t for t in tools if t.name in MINDMAP_ALLOWED_TOOL_SET]
+    skipped = sorted(t.name for t in tools if t.name not in MINDMAP_ALLOWED_TOOL_SET)
+    if skipped:
+        logger.info("已屏蔽 MCP 思维导图工具（不绑定给模型）：%s", skipped)
+    if not allowed:
+        logger.warning(
+            "markmap-mcp-server 未提供白名单内的任何工具 %s，跳过思维导图能力",
+            sorted(MINDMAP_ALLOWED_TOOL_SET),
+        )
+        return []
+
+    logger.info("MCP 思维导图工具已加载：%s", [t.name for t in allowed])
+    return allowed
+
+
 async def _load_official_tools() -> list:
     """连接 vendor/mcp-servers 下的官方参考服务器，返回可交给模型的工具。
 
@@ -2935,6 +3069,12 @@ async def build_workflow():
         tools += await _load_web_search_tools()
     else:
         logger.info("MCP 网络搜索已关闭（MCP_WEB_SEARCH_ENABLED=0）")
+
+    if MCP_MINDMAP_ENABLED:
+        # 软失败：未就绪返回 []，不影响上面任何已加载的工具
+        tools += await _load_mindmap_tools()
+    else:
+        logger.info("MCP 思维导图已关闭（MCP_MINDMAP_ENABLED=0）")
 
     if MCP_OFFICIAL_SERVERS_ENABLED:
         # 软失败：逐个 server 处理，坏一个只少那一个的工具

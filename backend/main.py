@@ -12,10 +12,11 @@ import re
 import secrets
 import socket
 import subprocess
+import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -26,7 +27,9 @@ from pydantic import BaseModel, Field
 from backend.config import (
     DEFAULT_MEMORY_SOURCE,
     DEFAULT_MEMORY_TOPIC,
+    IMAGE_DIR,
     LONG_TERM_MAX_LEN,
+    MINDMAP_OUTPUT_DIR,
     RAG_CLEANUP_DAYS,
     RAG_ENABLED,
     TOOL_APPROVAL_ENABLED,
@@ -38,6 +41,7 @@ from backend.database import (
     cleanup_file_index,
     cleanup_long_term,
     fetch_history_rows,
+    fetch_turn_images,
     fetch_turn_user_message,
     find_long_term_by_hash,
     get_session_display_titles,
@@ -361,6 +365,42 @@ FRONTEND_VENDOR = Path(__file__).resolve().parent.parent / "frontend" / "vendor"
 if FRONTEND_VENDOR.is_dir():
     app.mount("/vendor", StaticFiles(directory=FRONTEND_VENDOR), name="vendor")
 
+# 用户发来的图片：POST /images 往这里落盘，前端用 /images/<文件名> 显示。
+# 目录先建出来——StaticFiles 要求挂载时目录存在，缺了会在启动报错。
+IMAGE_DIR_PATH = Path(IMAGE_DIR)
+IMAGE_DIR_PATH.mkdir(parents=True, exist_ok=True)
+
+
+@app.post("/images")
+async def upload_images(files: list[UploadFile] = File(...)) -> dict:
+    """收用户发来的图片，落盘后返回文件名列表（前端随消息一起回传给 /chat/stream）。
+
+    为什么先上传再发消息，而不是把图片塞进消息体一起发：图片是二进制，塞进 JSON 只会
+    变成 base64 大字符串，SSE 那一侧也带不动。分两步后，消息体里只是一个（或多个）短
+    文件名，模型上下文里再由后端按文件名读盘转成多模态块。
+
+    文件名由这里生成（uuid + 原后缀），不用客户端传来的名字：客户端名字可能重名、
+    可能带路径分隔符，拿它拼路径等于把写盘位置交给调用方。
+    """
+    saved: list[str] = []
+    for f in files:
+        suffix = Path(f.filename or "").suffix.lower()
+        name = f"{uuid.uuid4().hex}{suffix}"
+        data = await f.read()
+        (IMAGE_DIR_PATH / name).write_bytes(data)
+        saved.append(name)
+    return {"images": saved}
+
+
+# 静态目录挂在路由之后：Mount 会吞掉 /images 下的全部方法，
+# 先挂会让上面的 POST /images 变成 405。
+app.mount("/images", StaticFiles(directory=IMAGE_DIR_PATH), name="images")
+
+# 思维导图 HTML：markmap MCP 生成的文件落在这里，前端用 /mindmaps/<文件名> 嵌 iframe。
+MINDMAP_DIR_PATH = Path(MINDMAP_OUTPUT_DIR)
+MINDMAP_DIR_PATH.mkdir(parents=True, exist_ok=True)
+app.mount("/mindmaps", StaticFiles(directory=MINDMAP_DIR_PATH), name="mindmaps")
+
 # 前端静态页面路径（backend/../frontend/index.html）
 FRONTEND_INDEX = Path(__file__).resolve().parent.parent / "frontend" / "index.html"
 
@@ -381,6 +421,9 @@ class ChatRequest(BaseModel):
     # 渠道标识：网页前端不带（默认 web），QQ 插件带 "qq"。它决定 head 里的渠道说明
     # 与用哪一份输出约定（见 workflow.QQ_ANSWER_NOTE / _channel_block）。
     channel: str | None = None
+    # 本轮用户发来的图片文件名（POST /images 返回的那一串，如 ["a1b2c3.png"]）。
+    # 只是文件名，不是 URL：后端按名字去 IMAGE_DIR 读盘、转成多模态块喂模型。
+    images: list[str] | None = None
 
 
 def _resolve_session_id(raw: str | None) -> str:
@@ -404,7 +447,11 @@ async def chat(req: ChatRequest, request: Request) -> dict:
     session_id = _resolve_session_id(req.session_id)
 
     # 1. 创建初始状态（session_id 决定历史检索范围与落库归属）
-    initial_state = {"user_message": req.message, "session_id": session_id}
+    initial_state = {
+        "user_message": req.message,
+        "session_id": session_id,
+        "images": req.images or [],
+    }
 
     # 2. 异步调用 LangGraph 工作流（内部会组装历史、调用模型、执行 MCP/检索工具、写入历史）
     #    图挂了 checkpointer，thread_id 因此是必填项；复用 session_id 作为线程标识。
@@ -526,6 +573,7 @@ async def _stream_workflow(
     message: str | None = None,
     resume=None,
     channel: str = CHANNEL_WEB,
+    images: list[str] | None = None,
 ):
     """SSE 流式跑一轮工作流：/chat/stream、/chat/edit、/chat/regenerate 共用。
 
@@ -585,7 +633,11 @@ async def _stream_workflow(
                 result = await request.app.state.workflow.ainvoke(resume, config=run_config)
             else:
                 result = await request.app.state.workflow.ainvoke(
-                    {"user_message": message, "session_id": session_id},
+                    {
+                        "user_message": message,
+                        "session_id": session_id,
+                        "images": images or [],
+                    },
                     config=run_config,
                 )
             interrupts = result.get("__interrupt__")
@@ -694,6 +746,7 @@ async def chat_stream(req: ChatRequest, request: Request):
         _resolve_session_id(req.session_id),
         req.message,
         channel=(req.channel or "").strip() or CHANNEL_WEB,
+        images=req.images,
     )
 
 
@@ -785,6 +838,8 @@ class ChatEditRequest(BaseModel):
     session_id: str
     row_id: int
     message: str
+    # 修改后这一轮带的图片：前端把原轮次的图片原样回传（没删就还是那些文件名）。
+    images: list[str] | None = None
 
 
 class ChatRegenerateRequest(BaseModel):
@@ -796,7 +851,11 @@ class ChatRegenerateRequest(BaseModel):
 
 
 async def _rewind_and_stream(
-    request: Request, session_id: str, row_id: int, message: str
+    request: Request,
+    session_id: str,
+    row_id: int,
+    message: str,
+    images: list[str] | None = None,
 ):
     """回退历史 → 用给定输入重跑一轮。修改与重新生成的公共部分。
 
@@ -817,7 +876,7 @@ async def _rewind_and_stream(
     )
     # 回退后重新入图：prepare_context 走 fetch_context_rows，锚点及之后的行已不在
     # 组装范围内，模型看到的历史正好停在修改点之前。
-    return await _stream_workflow(request, session_id, message)
+    return await _stream_workflow(request, session_id, message, images=images)
 
 
 @app.post("/chat/edit")
@@ -829,7 +888,9 @@ async def chat_edit(req: ChatEditRequest, request: Request):
     message = (req.message or "").strip()
     if not message:
         raise HTTPException(status_code=400, detail="修改后的内容不能为空")
-    return await _rewind_and_stream(request, req.session_id, req.row_id, message)
+    return await _rewind_and_stream(
+        request, req.session_id, req.row_id, message, images=req.images
+    )
 
 
 @app.post("/chat/regenerate")
@@ -838,14 +899,19 @@ async def chat_regenerate(req: ChatRegenerateRequest, request: Request):
 
     对应前端的「重新生成」按钮。用户输入优先取后端库里那一轮的原文（不信前端回传，
     也省得前端为很早的历史去拼内容）；req.message 是非必填的回退来源。
+    images 同样从库里那一轮取回（重新生成 = 用同样的输入再跑一遍，图也照旧）。
     """
     session_id = _resolve_session_id(req.session_id)
     message = (req.message or "").strip()
     if not message:
         message = (fetch_turn_user_message(session_id, req.row_id) or "").strip()
-    if not message:
+    images = fetch_turn_images(session_id, req.row_id)
+    # 纯图片的一轮没有文字，只要还有图就能重新生成；两样都没有才是「找不到这一轮」
+    if not message and not images:
         raise HTTPException(status_code=404, detail="找不到该轮的原始用户输入")
-    return await _rewind_and_stream(request, session_id, req.row_id, message)
+    return await _rewind_and_stream(
+        request, session_id, req.row_id, message, images=images
+    )
 
 
 @app.get("/history")
@@ -894,6 +960,7 @@ def chat_history(
                 "tool_output": row["tool_output"],
                 "file_refs": row["file_refs"],
                 "file_texts": history_file_texts(row),
+                "images": row["images"] or [],
                 "created_at": row["created_at"].isoformat()
                 if row["created_at"] is not None
                 else None,

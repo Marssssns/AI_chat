@@ -93,6 +93,10 @@ class ConversationHistory(Base):
     # 文件地址列表 [{"path": 规范化绝对路径, "name": 文件名}]；重建上下文时按路径重新读盘，
     # 读不到再回退到本行 process_trace 里同路径的 full_text（见 _load_history_file_text）。
     file_refs = Column(JSON, nullable=True, comment="本轮读取到的文件地址（JSON 数组）")
+    # 用户这轮发来的图片：/images/ 下的文件名列表（如 ["a1b2c3.png"]）。
+    # 存文件名不存绝对路径，也不存 data URL（data URL 进 DB 会把行撑得很大）；
+    # 组装上下文时按文件名去 IMAGE_DIR 读盘再转 data URL 喂给模型（见 workflow）。
+    images = Column(JSON, nullable=True, comment="本轮用户发的图片（/images/ 下的文件名列表）")
     # 上下文压缩标记（见 workflow.compress_history）。两个布尔位组合出四种状态：
     #   (0,0) 正常轮次        → 参与组装
     #   (1,0) 已被压掉        → 不参与组装，但历史仍在、前端可见
@@ -318,6 +322,10 @@ _CONVERSATION_HISTORY_COLUMNS: tuple[tuple[str, str], ...] = (
         "ADD COLUMN file_refs JSON NULL COMMENT '本轮读取到的文件地址（JSON 数组）'",
     ),
     (
+        "images",
+        "ADD COLUMN images JSON NULL COMMENT '本轮用户发的图片（/images/ 下的文件名列表）'",
+    ),
+    (
         "is_compressed",
         "ADD COLUMN is_compressed TINYINT NOT NULL DEFAULT 0 "
         "COMMENT '是否已被并入摘要（1=已压缩，不参与上下文组装）'",
@@ -432,6 +440,7 @@ def store_conversation(
     think_content: str | None = None,
     tool_output: str | None = None,
     file_refs: list | None = None,
+    images: list | None = None,
 ) -> int | None:
     """将一轮对话（用户输入 + AI 最终回复 + 可选过程记录）写入数据库。
 
@@ -440,6 +449,7 @@ def store_conversation(
     session_id 标识本轮属于哪个会话；为 None 时存 NULL（不归属任何会话）。
     think_content / tool_output / file_refs 是 process_trace 的规范化投影，供
     prepare_context 重建跨轮上下文；无内容时存 NULL（空串也归为 NULL）。
+    images 是用户本轮发的图片文件名列表（/images/ 下），无图时存 NULL。
 
     return: 新行的自增主键 id。前端要拿它做「修改 / 重新生成」的定位锚点
             （回退时按 id 判定该轮及其之后，见 rewind_session），故 workfow 会把它
@@ -454,6 +464,7 @@ def store_conversation(
             think_content=think_content or None,
             tool_output=tool_output or None,
             file_refs=file_refs or None,
+            images=images or None,
         )
         session.add(row)
         session.commit()
@@ -541,6 +552,20 @@ def fetch_turn_user_message(session_id: str, row_id: int) -> str | None:
     return row[0] if row is not None else None
 
 
+def fetch_turn_images(session_id: str, row_id: int) -> list | None:
+    """取某一轮用户发的图片文件名列表（「重新生成」时把原来的图一起带上）。"""
+    with SessionLocal() as session:
+        row = (
+            session.query(ConversationHistory.images)
+            .filter(
+                ConversationHistory.id == row_id,
+                ConversationHistory.session_id == session_id,
+            )
+            .first()
+        )
+    return list(row[0]) if row is not None and row[0] else None
+
+
 def fetch_history(limit: int = 20) -> list:
     """检索 is_active=1 的最近 limit 条历史，按时间正序返回消息列表。
 
@@ -612,6 +637,7 @@ def fetch_history_rows(limit: int = 20, session_id: str | None = None) -> list:
             "think_content": row.think_content,
             "tool_output": row.tool_output,
             "file_refs": row.file_refs,           # JSON 列：同上
+            "images": row.images,                 # JSON 列：图片文件名列表，无图为 None
             "is_compressed": int(row.is_compressed or 0),
             "is_summary": int(row.is_summary or 0),
             "created_at": row.created_at,
@@ -656,6 +682,7 @@ def fetch_context_rows(session_id: str) -> list:
             "think_content": row.think_content,
             "tool_output": row.tool_output,
             "file_refs": row.file_refs,
+            "images": row.images,
             "is_compressed": int(row.is_compressed or 0),
             "is_summary": int(row.is_summary or 0),
             "created_at": row.created_at,
