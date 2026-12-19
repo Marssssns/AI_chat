@@ -78,6 +78,9 @@ vendor/
 # 二进制是本机 go build 的产物，不入库，缺失时只降级不报错（见 workflow._load_write_tools）。
 bin/
 ai_output/
+# 聊天图片与思维导图 HTML：运行时生成的数据，不入库（目录缺失时启动会自动建）
+ai_images/
+ai_mindmaps/
 
 # ── MCP 网络搜索：依赖产物 ──
 # vendor/open-websearch/ 的 package.json 与 package-lock.json 入库（等价于上面的 Go 源码，便于重建）；
